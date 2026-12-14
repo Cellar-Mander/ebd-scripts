@@ -162,6 +162,14 @@ def python_def_ends(path, text):
     return {n.lineno: n.end_lineno for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
 
+def in_attributes(line, indent):
+    """Whether a line below a test attribute indented `indent` is still among its attributes. Comment and
+    blank lines (a [Theory]'s commented rows) are, and so is an attribute's continuation line (an
+    [InlineData(...)] over two lines), which is indented deeper than the attribute; the method is not."""
+    return (line.lstrip().startswith(("[", "#[")) or not line.strip()
+            or len(line) - len(line.lstrip()) > indent or bool(LINE_COMMENT.match(line)))
+
+
 def test_defs(path, text):
     """Test functions in a file (Python, Go, JS/TS, C#, Rust), with their line spans."""
     lines = text.splitlines()
@@ -174,9 +182,7 @@ def test_defs(path, text):
             found.append((i, i + 1, *t))
         elif ATTR_TEST.match(lines[i]):
             indent = len(ATTR_TEST.match(lines[i]).group(1))
-            j = i
-            while j < len(lines) and lines[j].lstrip().startswith(("[", "#[")):
-                j += 1
+            j = next((k for k in range(i, len(lines)) if not in_attributes(lines[k], indent)), len(lines))
             n = ATTR_NAME.search(lines[j]) if j < len(lines) else None
             if n:
                 found.append((i, j + 1, indent, n.group(1) or n.group(2)))
