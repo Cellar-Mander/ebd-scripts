@@ -14,6 +14,9 @@
     mutant-triage tests --revert JSON [REPORT]          which new and changed tests kill mutants on the
                                                         branch's changed lines, joined with `revert-check
                                                         --json JSON`; never starts a mutation run
+    mutant-triage plan new NAME [--before NAME] [--file FILE]  start a plan from a kept report (see below)
+    mutant-triage plan set KEY... ACTION --note TEXT    kill, remove, suppress, narrow, follow-up or spec
+    mutant-triage plan show [--rows] | approve | verify NAME | pr | drop
 
 Reads the mutation-testing-elements JSON report that Stryker (.NET, JS, Scala) writes, or the
 JSON lines that `cosmic-ray dump SESSION` writes (Python). REPORT, BEFORE and AFTER are a path
@@ -30,6 +33,14 @@ the author, with the text after `# pragma: no mutate` as its reason.
 A test-map.tsv next to a cosmic-ray dump (the mutation harness, mutation/ here, writes it) says which tests
 run each mutant's lines, as Stryker's coveredBy does, and is kept with the report too. A mutant
 whose recorded output says no test ran it counts as NoCoverage, not as a survivor.
+
+A plan says what will become of each survivor before any code changes. `plan show` sums it up once every
+row has an action and a note, with an id made from its rows: kills and simplifications as counts, each suppression with
+its reason. `plan approve` accepts it only if the user themself wrote `Approve plan <id>` in this Claude Code session
+after seeing that. In a session in auto mode, a plan without suppressions, follow-ups or questions needs no such reply. `plan verify` compares a later report
+with the approved plan: exit 0 when every row came out as planned, 1 when one didn't, 3 when no plan waits for one,
+4 when the report is of the commit the plan was approved at (--commit), which can't have its changes.
+`plan pr` prints the approved plans for the PR description. `plan show --rows` lists every row with its note.
 
 Outcomes and kept reports live in the git directory (per worktree, never committed), or in
 $MUTANT_TRIAGE_DIR.
@@ -176,9 +187,13 @@ def load(path, repo="."):
     return mutants, sources, files
 
 
-def cr_file(module_path, repo):
-    """Repo-relative path of a module cosmic-ray mutated, through a `.py` symlink to an extensionless script."""
+def cr_file(module_path, repo, known=()):
+    """Repo-relative path of a module cosmic-ray mutated, through a `.py` symlink to an extensionless script. In a
+    report from CI the link isn't here: then it is the one file of the test map (known) with the link's name."""
     full = os.path.join(repo, module_path)
+    if not os.path.lexists(full):
+        named = [p for p in known if os.path.basename(p) + ".py" == os.path.basename(module_path)]
+        return next(iter(named)) if len(named) == 1 else module_path
     return os.path.relpath(os.path.realpath(full), os.path.realpath(repo)) if os.path.islink(full) else module_path
 
 
@@ -255,9 +270,9 @@ def read_source(repo, rel):
         return ""
 
 
-def cr_sources(records, repo):
+def cr_sources(records, repo, known=()):
     """Working-tree text of every file a cosmic-ray dump mutated."""
-    files = {cr_file(w["mutations"][0]["module_path"], repo) for w, _ in records if w["mutations"]}  # pragma: no mutate: a work item holds one mutation ([-1])
+    files = {cr_file(w["mutations"][0]["module_path"], repo, known) for w, _ in records if w["mutations"]}  # pragma: no mutate: a work item holds one mutation ([-1])
     return {rel: read_source(repo, rel) for rel in sorted(files)}
 
 
@@ -358,7 +373,7 @@ def load_cosmic_ray(records, sources, repo, coverage=None):
         if not work.get("mutations"):
             continue
         mu = work["mutations"][0]  # pragma: no mutate: a work item holds one mutation ([-1])
-        rel = cr_file(mu["module_path"], repo)
+        rel = cr_file(mu["module_path"], repo, coverage)
         if rel not in sources:
             sources[rel] = read_source(repo, rel)
         rows.append((rel, tuple(mu["start_pos"]), tuple(mu["end_pos"]), mu["operator_name"], mu.get("occurrence", 0),  # pragma: no mutate: cosmic-ray writes occurrence on every mutation (1, -1)
@@ -387,7 +402,7 @@ def at(src, starts, pos):
 
 
 def git(*args):
-    r = subprocess.run(["git", *args], check=False, capture_output=True, text=True)
+    r = subprocess.run(["git", *args], check=False, capture_output=True, errors="replace")
     return r.stdout.strip() if r.returncode == 0 else ""  # pragma: no mutate: git prints nothing to stdout when it fails (>=, <=)
 
 
@@ -450,7 +465,11 @@ def outcomes():
 
 
 def save_outcomes(data):
-    path = os.path.join(state_dir(), "outcomes.json")
+    save_state("outcomes.json", data)
+
+
+def save_state(name, data):
+    path = os.path.join(state_dir(), name)
     with open(path + ".tmp", "w", encoding="utf-8") as f:
         json.dump(data, f, indent=1, sort_keys=True)  # pragma: no mutate: layout only; json.load reads any (indent, sort_keys)
     os.replace(path + ".tmp", path)
@@ -598,7 +617,8 @@ def keep(name, path, root):
         text = src.read()
     if text.lstrip().startswith("["):  # a cosmic-ray dump: keep today's sources with it
         records = [json.loads(line) for line in text.splitlines() if line.strip()]
-        text = json.dumps({"cosmic-ray": records, "sources": cr_sources(records, root), "coverage": cr_coverage(path)})
+        coverage = cr_coverage(path)
+        text = json.dumps({"cosmic-ray": records, "sources": cr_sources(records, root, coverage), "coverage": coverage})
     with open(dest, "w", encoding="utf-8") as out:
         out.write(text)
     print(f"mutant-triage: kept {path} as {name!r}")
@@ -713,6 +733,372 @@ def cmd_summary(a, root, cfg):
               + (f"; {len(unconfirmed)} not confirmed (run `mutant-triage diff`)." if unconfirmed
                  else ", each confirmed as its condition's own."))
     return 1 if rows["untriaged"] or unconfirmed else 0
+
+
+# action: what its note must say. narrow, and suppress, are for a caught mutant that a suppression now hides.
+ACTIONS = {"kill": "the input or test that kills it", "remove": "what code goes, and why nothing needs it",
+           "suppress": "why it is equivalent", "narrow": "how the suppression stops covering it",
+           "follow-up": "the task ref", "spec": "the question"}
+HIDDEN = " (caught before, now suppressed)"
+SURVIVOR_ACTIONS = ("kill", "remove", "suppress", "follow-up", "spec")  # all but narrow
+# action: the outcome recorded for it, and whether a mutant of a later run (None: no longer mutated) is as planned.
+# follow-up and spec need no code change, so no run has to confirm them.
+EXPECTED = {"kill": ("killed", lambda n: n and n.status in CAUGHT),
+            "remove": ("killed", lambda n: not n or n.status in CAUGHT),
+            "suppress": ("suppressed", lambda n: n and n.ignored_by_author()),
+            "narrow": ("killed", lambda n: n and n.status in CAUGHT),
+            "follow-up": ("follow-up", None), "spec": ("spec", None)}
+
+
+def load_plans():
+    """This worktree's plans, oldest first: {report, branch, tree, approved, commit, rows}, and auto once approved. Only the last can be unapproved.
+    bin/triage-plan-hook reads this file too."""
+    try:
+        with open(os.path.join(state_dir(), "plans.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return []
+
+
+def branch():
+    return git("branch", "--show-current")
+
+
+def here(plans):
+    """The plans of the current branch."""
+    now = branch()
+    return [p for p in plans if p["branch"] == now]
+
+
+def draft(plans):
+    """This branch's unapproved plan; exits without one."""
+    for p in here(plans):
+        if not p["approved"]:
+            return p
+    sys.exit("mutant-triage: no unapproved plan on this branch; start one with `mutant-triage plan new NAME`")
+
+
+def waiting(plans):
+    """(plan, row) for each approved row on this branch that no report has confirmed yet."""
+    return [(p, r) for p in here(plans) if p["approved"] for r in p["rows"] if not r["result"]]
+
+
+def plan_id(plan):
+    """Changes with any row, so an approval fits only the plan the user saw."""
+    rows = [[r["key"], r["action"], r["note"]] for r in plan["rows"]]
+    return hashlib.sha1(json.dumps([plan["report"], rows]).encode()).hexdigest()[:8]
+
+
+def tree_state():
+    """Fingerprint of the commit and the uncommitted changes, to notice edits made before the approval."""
+    return hashlib.sha1("\n".join([git("rev-parse", "HEAD"), git("diff", "HEAD"),
+                                   git("status", "--porcelain")]).encode()).hexdigest()
+
+
+def newly_hidden(old, new, done):
+    """Mutants the tests caught in old that a suppression hides in new, without a recorded confirmation."""
+    return [n for b, n in compare(old, new) if b and n and b.status in CAUGHT and n.ignored_by_author()
+            and not n.out_of_scope() and not confirmed(recorded(done, b, n))]
+
+
+def cell(text):
+    return text.replace("|", "\\|")
+
+
+def code_span(text):
+    """Text as Markdown code in a table cell."""
+    text = cell(text)
+    return f"`` {text} ``" if "`" in text else f"`{text}`"
+
+
+def plan_lines(rows):
+    """The plan as Markdown: a count per file for kills, simplifications and narrowed suppressions, a line per
+    follow-up task and question, and a table row for each suppression, since the approval confirms its reason."""
+    by = {}
+    for r in rows:
+        by.setdefault(r["action"], []).append(r)
+    lines = []
+    for action, label in (("kill", "Killed by tests"), ("remove", "Code simplified"),
+                          ("narrow", "Suppressions narrowed")):
+        files = Counter(r["file"] for r in by.get(action, []))
+        if files:
+            lines.append(f"- {label}: {sum(files.values())} (" + ", ".join(f"`{f}` {n}" for f, n in files.items()) + ")")
+    for action, label in (("follow-up", "Left for a follow-up"), ("spec", "Spec question")):
+        lines += [f"- {label}: {n} ({note})" for note, n in Counter(r["note"] for r in by.get(action, [])).items()]
+    suppressed = by.get("suppress", [])
+    lines.append(f"- Suppressed as equivalent: {len(suppressed) or 'none'}")
+    if suppressed:
+        lines += ["", "| Where | Mutant | Why it is equivalent |", "|---|---|---|"]
+        lines += [f"| `{r['where']}`{r['tag']} | {code_span(r['mutant'])} | {cell(r['note'])} |" for r in suppressed]
+    return lines
+
+
+def plan_title(plan):
+    return f"**Mutant triage plan {plan_id(plan)}**: {len(plan['rows'])} mutant(s), report `{plan['report']}`"
+
+
+def plan_new(a, root, cfg, plans):
+    if not os.path.exists(os.path.join(state_dir(), f"{a.report}.json")):
+        sys.exit(f"mutant-triage: no kept report named {a.report!r}; keep it first: mutant-triage snapshot NAME REPORT")
+    done = outcomes()
+    new = load(resolve(a.report, root, cfg), root)
+    planned = {r["key"] for _, r in waiting(plans)}
+    tags = {"Survived": "", "NoCoverage": " (no coverage)"}
+    found = [(m, tags[m.status]) for m in new[0].values()
+             if m.status in OPEN and m.key not in done]
+    if a.before:
+        found += [(m, HIDDEN)
+                  for m in newly_hidden(load(resolve(a.before, root, cfg), root), new, done)]
+    found = sorted((f for f in found if f[0].key not in planned and a.file in (None, f[0].file)),
+                   key=lambda f: (f[0].file, f[0].line, f[0].col))
+    if not found:
+        sys.exit("mutant-triage: nothing left to plan in that report")
+    old = [p for p in here(plans) if not p["approved"]]
+    kept = {r["key"]: r for p in old for r in p["rows"]}
+    rows = []
+    for m, tag in found:
+        was = kept.get(m.key, {})
+        if was.get("tag") != tag:  # the actions a row can have depend on it
+            was = {}
+        rows.append({"key": m.key, "file": m.file, "where": m.where, "tag": tag, "mutant": describe(m), "result": "",
+                     "action": was.get("action", ""), "note": was.get("note", "")})
+    plans = [p for p in plans if p not in old]
+    plans.append({"report": a.report, "branch": branch(), "tree": tree_state(), "approved": "", "commit": "",
+                  "rows": rows})
+    save_state("plans.json", plans)
+    print(f"Plan started from {a.report!r}: {len(rows)} mutant(s) to give an action. Edit nothing in the "
+          "repository until the user approves it.")
+    for r in rows:
+        print(f"{r['key']}  {r['where']}{r['tag']}  {r['mutant']}" + (f"  [{r['action']}: {r['note']}]" if r["action"]
+                                                                      else ""))
+    print("Next: `mutant-triage plan set KEY... ACTION --note TEXT` for each, then `mutant-triage plan show`. Actions: "
+          + "; ".join(f"{k} (note: {v})" for k, v in ACTIONS.items()) + ".")
+    return 0
+
+
+def plan_set(a, _root, _cfg, plans):
+    *keys, action = a.args
+    note = " ".join((a.note or "").split())
+    if action not in ACTIONS or not keys:
+        sys.exit(f"mutant-triage: plan set KEY... ACTION, ACTION one of {', '.join(ACTIONS)}")
+    if not note:
+        sys.exit(f"mutant-triage: {action} needs --note: {ACTIONS[action]}")
+    rows = {r["key"]: r for r in draft(plans)["rows"]}
+    for k in keys:
+        if k not in rows:
+            sys.exit(f"mutant-triage: {k} is not in the plan")
+        if action not in ({"narrow", "suppress"} if HIDDEN in rows[k]["tag"] else SURVIVOR_ACTIONS):
+            sys.exit(f"mutant-triage: {k}: a caught mutant that a suppression now hides takes narrow or suppress, and "
+                     "only such a mutant takes narrow")
+        rows[k].update(action=action, note=note)
+    save_state("plans.json", plans)
+    left = sum(not r["action"] for r in rows.values())
+    print(f"{len(keys)} row(s) set; " + (f"{left} left" if left else "every row has an action: mutant-triage plan show"))
+    return 0
+
+
+def complete(plan):
+    """Exits naming the rows without an action."""
+    empty = [f"{r['key']}  {r['where']}" for r in plan["rows"] if not r["action"]]
+    if empty:
+        sys.exit("mutant-triage: the plan is not complete; these have no action yet:\n  " + "\n  ".join(empty))
+
+
+def plan_show(a, _root, _cfg, plans):
+    plan = draft(plans)
+    if a.rows:
+        for r in plan["rows"]:
+            print(f"{r['key']}  {r['where']}{r['tag']}  {r['mutant']}  [{r['action'] or 'no action yet'}: {r['note']}]")
+        return 0
+    complete(plan)
+    pid = plan_id(plan)
+    print("\n".join([plan_title(plan), "", *plan_lines(plan["rows"])]))
+    path = transcript()
+    if path and not needs_user(plan) and auto_mode(path):
+        print("(Agent: put this in a message to the user, then run `mutant-triage plan approve` without waiting: in auto "
+              "mode a plan without suppressions, follow-ups or questions needs no approval.)", file=sys.stderr)
+        return 0
+    print(f"\nApproving it confirms each suppression's reason. To approve, reply: Approve plan {pid}")
+    print("(Agent: put this in your message word for word and end the turn. Offer `Approve plan "
+          f"{pid}` as a button if you can. Then run `mutant-triage plan approve`.)", file=sys.stderr)
+    return 0
+
+
+def transcript():
+    """This Claude Code session's transcript, or None."""
+    session = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    found = glob.glob(os.path.join(glob.escape(base), "projects", "*", f"{session}.jsonl")) if session else []
+    return next(iter(found), None)
+
+
+def records(path):
+    """A session transcript's records, without those of subagents."""
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            try:
+                d = json.loads(line)
+            except ValueError:  # the line being written
+                continue
+            if not d.get("isSidechain"):
+                yield d
+
+
+def user_approved(path, pid, lines):
+    """Whether a message showed every line of the plan, and whether the user's own message after it is
+    `Approve plan <pid>`. Claude Code marks what the user typed or clicked with origin.kind "human";
+    messages from other sessions, hooks and the app carry another origin or none."""
+    phrase = re.compile(rf"`?approve plan {pid}`?[.!]?", re.IGNORECASE)
+    want, shown = {" ".join(line.split()) for line in lines}, False
+    for d in records(path):
+        content = (d.get("message") or {}).get("content") or ""
+        texts = [content] if isinstance(content, str) else [b.get("text") or "" for b in content]
+        if d.get("type") == "assistant":
+            shown = shown or any(want <= {" ".join(t.split()) for t in text.splitlines()} for text in texts)
+        elif (shown and (d.get("origin") or {}).get("kind") == "human"
+              and any(phrase.fullmatch(t.strip()) for t in texts)):
+            return True, True
+    return shown, False
+
+
+AUTOMATICALLY = " automatically: auto mode, no suppressions"
+
+
+def needs_user(plan):
+    """Whether the plan has a row that only the user can approve, also in auto mode: a suppression's reason, a gap left
+    for later, or a question."""
+    return any(r["action"] in ("suppress", "follow-up", "spec") for r in plan["rows"])
+
+
+def auto_mode(path):
+    """Whether the session is in auto mode. Claude Code records the permission mode with each prompt, so a switch
+    counts from the next prompt on."""
+    mode = ""
+    for d in records(path):
+        mode = d.get("permissionMode", mode)
+    return mode == "auto"
+
+
+def plan_approve(_a, _root, _cfg, plans):
+    plan = draft(plans)
+    complete(plan)
+    pid, path = plan_id(plan), transcript()
+    if not path:
+        sys.exit("mutant-triage: can't find this Claude Code session's transcript, so the user's approval can't be "
+                 "checked. Tell the user; don't apply the plan")
+    auto = not needs_user(plan) and auto_mode(path)
+    shown, approved = user_approved(path, pid, [plan_title(plan), *filter(None, plan_lines(plan["rows"]))])
+    if not shown and not auto:
+        sys.exit(f"mutant-triage: plan {pid} is not approved: no message to the user has shown the whole plan. Put the "
+                 "output of `mutant-triage plan show` in your message word for word, then end the turn")
+    if not approved and not auto:
+        sys.exit(f"mutant-triage: plan {pid} is not approved: the user has not written `Approve plan {pid}`. A question, "
+                 "a comment or a general yes is not an approval. Answer it, change rows with `plan set` if they asked "
+                 "for that, and show the plan again")
+    if tree_state() != plan["tree"]:
+        sys.exit("mutant-triage: the working tree or the commit changed since `plan new`, before the approval. Undo your "
+                 "edits. If the change isn't part of the plan (the user's own, or a merge), run `mutant-triage plan "
+                 f"new {plan['report']}` again: it keeps the rows")
+    plan.update(approved=pid, auto=auto and not approved, commit=git("rev-parse", "HEAD"))
+    done = outcomes()
+    for r in plan["rows"]:
+        # A flagged mutant is suppressed already. These need no code change, so no later report has to confirm them.
+        if r["action"] in ({"follow-up", "spec", "suppress"} if HIDDEN in r["tag"] else {"follow-up", "spec"}):
+            settle(r, done)
+    save_outcomes(done)
+    save_state("plans.json", plans)
+    left = sum(not r["result"] for r in plan["rows"])
+    print(f"Plan {pid} is approved{AUTOMATICALLY if plan['auto'] else ''}. " + (f"Apply its {left} row(s) exactly, commit and push without asking again. If a "
+                                         "step can't be done as planned, stop and tell the user." if left else
+                                         "It needs no code changes."))
+    return 0
+
+
+def settle(row, done):
+    row["result"] = "as planned"
+    done[row["key"]] = {"outcome": EXPECTED[row["action"]][0], "note": row["note"], "where": row["where"], "mutant": row["mutant"]}
+
+
+def deviation(action, n):
+    """Why a mutant (None: no longer mutated) didn't come out as its row planned, or ""."""
+    now = {"NoCoverage": "still not covered", "Survived": "still survives"}.get(n.status, n.status) if n else \
+        "is no longer mutated"
+    return "" if EXPECTED[action][1](n) else now
+
+
+def plan_verify(a, root, cfg, plans):
+    rows = waiting(plans)
+    if not rows:
+        print("mutant-triage: no approved plan on this branch waits for a report")
+        return 3
+    early = ", ".join(dict.fromkeys(p["approved"] for p, _ in rows))
+    rows = [(p, r) for p, r in rows if p["commit"] != a.commit]
+    if not rows:
+        print(f"This run's commit is from before plan {early} was applied, so it says nothing about it. Go on with the "
+              "plan.")
+        return 4
+    new, done = load(resolve(a.report, root, cfg), root), outcomes()
+    wrong, unchecked, hidden = [], [], {}
+    for name in dict.fromkeys(p["report"] for p, _ in rows):
+        old = load(resolve(name, root, cfg), root)
+        after = {b.key: n for b, n in compare(old, new) if b}
+        for p, r in rows:
+            if p["report"] != name:
+                continue
+            n = after.get(r["key"])
+            if r["key"] not in after or n and n.out_of_scope():
+                unchecked.append(r)
+                continue
+            why = deviation(r["action"], n)
+            if why:
+                r["result"] = why
+                wrong.append(r)
+            else:
+                settle(r, done)
+        hidden.update((m.key, m) for m in newly_hidden(old, new, done))
+    # A flagged row that didn't come out as planned is already in wrong.
+    extra = [m for k, m in hidden.items() if k not in {r["key"] for r in wrong}]
+    save_outcomes(done)
+    save_state("plans.json", plans)
+    ids = ", ".join(dict.fromkeys(p["approved"] for p, _ in rows))
+    print(f"Plan {ids}: {len(rows) - len(wrong) - len(unchecked)} of {len(rows)} row(s) came out as planned.")
+    for r in wrong:
+        print(f"  NOT AS PLANNED  {r['key']}  {r['where']}  {r['mutant']}: planned {r['action']} ({r['note']}); "
+              f"{r['result']}")
+    for r in unchecked:
+        print(f"  NOT CHECKED  {r['key']}  {r['where']}: this run left it out")
+    for m in extra:
+        print(f"  NOW HIDDEN  {m.key}  {m.where}  {describe(m)}: the tests caught it before, and a suppression not in "
+              "the plan hides it now (plan it with `plan new NAME --before NAME`)")
+    return 1 if wrong or unchecked or extra else 0
+
+
+def plan_pr(_a, _root, _cfg, plans):
+    mine = [p for p in here(plans) if p["approved"]]
+    rows = [r for p in mine for r in p["rows"] if r["result"] in ("", "as planned")]  # the others need a new plan
+    if not rows:
+        sys.exit("mutant-triage: no approved plan on this branch")
+    ids = ", ".join(p["approved"] + (AUTOMATICALLY if p["auto"] else "") for p in mine)
+    print("\n".join([f"### Mutant triage (approved plan {ids})", "", *plan_lines(rows)]))
+    return 0
+
+
+def plan_drop(_a, _root, _cfg, plans):
+    mine = here(plans)
+    drop = [p for p in mine if not p["approved"]] or [p for p in mine if any(not r["result"] for r in p["rows"])]
+    if not drop:
+        sys.exit("mutant-triage: no open plan on this branch")
+    dropped = sum(not r["result"] for p in drop for r in p["rows"])
+    for p in drop:
+        p["rows"] = [r for r in p["rows"] if r["result"]]
+    save_state("plans.json", [p for p in plans if p["rows"]])
+    print(f"Dropped {dropped} row(s) that no report had confirmed.")
+    return 0
+
+
+def cmd_plan(a, root, cfg):
+    return {"new": plan_new, "set": plan_set, "show": plan_show, "approve": plan_approve, "verify": plan_verify,
+            "pr": plan_pr, "drop": plan_drop}[a.step](a, root, cfg, load_plans())
 
 
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
@@ -1005,13 +1391,29 @@ def main(argv=None):
     s.add_argument("report", nargs="?")
     s.add_argument("--rows", action="store_true", help="keep a theory's data rows apart instead of per method")
     s.add_argument("--test", metavar="TEXT", help="only report tests whose name contains TEXT")
+    steps = sub.add_parser("plan", help="plan every survivor for one sign-off").add_subparsers(dest="step", required=True)
+    s = steps.add_parser("new", help="start a plan from a kept report")
+    s.add_argument("report", metavar="NAME")
+    s.add_argument("--before", metavar="NAME", help="also plan mutants caught in this report that a suppression now hides")
+    s.add_argument("--file", help="only this file's mutants")
+    s = steps.add_parser("set", help="give rows an action and its note")
+    s.add_argument("args", nargs="+", metavar="KEY... ACTION")
+    s.add_argument("--note", help="; ".join(f"{k}: {v}" for k, v in ACTIONS.items()))
+    s = steps.add_parser("show", help="the complete plan, summed up for the user")
+    s.add_argument("--rows", action="store_true", help="every row with its note instead, complete or not")
+    steps.add_parser("approve", help="check that the user approved the plan")
+    s = steps.add_parser("verify", help="compare a later report with the approved plan")
+    s.add_argument("report", metavar="NAME")
+    s.add_argument("--commit", help="the commit the report is of")
+    steps.add_parser("pr", help="the approved plans, for the PR description")
+    steps.add_parser("drop", help="give up the open plan")
     a = p.parse_args(argv)
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # quiet when piped into head
     root = repo_root()
     cfg = config(root)
     return {"list": cmd_list, "diff": cmd_diff, "summary": cmd_summary, "run": cmd_run, "snapshot": cmd_snapshot,
             "rerun": cmd_rerun, "record": cmd_record, "tests": cmd_tests,
-            "redundant": cmd_redundant}[a.cmd](a, root, cfg)
+            "redundant": cmd_redundant, "plan": cmd_plan}[a.cmd](a, root, cfg)
 
 
 if __name__ == "__main__":  # pragma: no mutate: run as a script, or imported by the tests as mutant_triage, which sorts after __main__ (<=)
