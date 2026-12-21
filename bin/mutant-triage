@@ -27,7 +27,7 @@ rewritten, diff and summary still pair it with its old self if it is the only un
 its kind in that file (or each run has the same number of them). A cosmic-ray dump has no source text: it is read from the working tree, and run and
 snapshot keep a copy with the report. A mutant cr-filter-pragma skipped counts as suppressed by
 the author, with the text after `# pragma: no mutate` as its reason.
-A coverage.json next to a cosmic-ray dump (the mutation harness, mutation/ here, writes it) says which tests
+A test-map.tsv next to a cosmic-ray dump (the mutation harness, mutation/ here, writes it) says which tests
 run each mutant's lines, as Stryker's coveredBy does, and is kept with the report too. A mutant
 whose recorded output says no test ran it counts as NoCoverage, not as a survivor.
 
@@ -182,9 +182,56 @@ def cr_file(module_path, repo):
     return os.path.relpath(os.path.realpath(full), os.path.realpath(repo)) if os.path.islink(full) else module_path
 
 
+# A copy of mutation/per_test_map.py's, since this tool ships as a single file; change both (a test compares them).
+def parse_test_map(text):
+    """(files, tests) of a per-test map's text, or a ValueError saying what is wrong with it."""
+    lines = text.split("\n")
+    if lines[0] != "per-test-map\t1":
+        raise ValueError(f"not a version 1 per-test map: it starts with {lines[0][:40]!r}, not 'per-test-map\\t1'. "
+                         "Another version, or the older JSON map; record it again")
+    paths, files, tests, test = [], {}, {}, None
+    for n, line in enumerate(lines[1:-2], 2):
+        kind, _, rest = line.partition("\t")
+        first, _, second = rest.partition("\t")
+        if kind == "file" and test is None and re.fullmatch(r"([0-9a-f]{64}|-)\t[^\t]+", rest) and second not in files:
+            files[second] = first
+            paths.append(second)
+        elif kind == "test" and re.fullmatch(r"[^\t]+", rest) and rest not in tests:
+            test = tests[rest] = ({}, [])
+        elif (test and re.fullmatch(r"src\t[0-9]+\t(\*|[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*)", line)
+              and int(first) < len(paths) and paths[int(first)] not in test[0]):
+            spans = [(int(a), int(b or a)) for a, b in re.findall(r"([0-9]+)(?:-([0-9]+))?", second)]
+            if any(a > b for a, b in spans):
+                raise ValueError(f"line {n} has a range that ends before it starts: {line[:80]!r}")
+            test[0][paths[int(first)]] = spans or "*"
+        elif test and re.fullmatch(r"data\t[0-9]+", line) and int(first) < len(paths):
+            test[1].append(paths[int(first)])
+        else:
+            raise ValueError(f"line {n} is not a valid row here: {line[:80]!r}")
+    if lines[-2:] != [f"end\t{len(tests)}", ""]:
+        raise ValueError(f"it doesn't end with an 'end' row for its {len(tests)} tests; it was cut off")
+    return files, tests
+
+
 def cr_coverage(report_path):
-    """Which tests run each line of the mutated files, {file: {sha256, tests, lines}}, from the coverage.json that
-    the mutation harness (mutation/mutation_select.py) writes next to its report; {} if there is none."""
+    """Which tests run each line of the mutated files, {file: {sha256, tests, lines}}, from the test-map.tsv that the
+    mutation harness writes next to its report (mutation/per-test-map.md), or the coverage.json that it wrote before
+    dev-tools 0.8.0; {} if there is neither. Exits if the map can't be read."""
+    path = os.path.join(os.path.dirname(report_path), "test-map.tsv")
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            files, tests = parse_test_map(f.read())
+    except FileNotFoundError:
+        pass
+    except ValueError as e:
+        sys.exit(f"mutant-triage: {path}: {e}")
+    else:
+        cov = {p: {"sha256": sha, "tests": list(tests), "lines": {}} for p, sha in files.items()}
+        for i, (src, _) in enumerate(tests.values()):
+            for p, spans in src.items():
+                for n in spans if isinstance(spans, str) else (n for a, b in spans for n in range(a, b + 1)):
+                    cov[p]["lines"].setdefault(str(n), []).append(i)
+        return cov
     try:
         with open(os.path.join(os.path.dirname(report_path), "coverage.json"), encoding="utf-8") as f:
             return json.load(f).get("files") or {}
@@ -196,7 +243,7 @@ def cr_covered_by(cov, src, first, last):
     """Tests a coverage map says run any of lines first..last, or [] if the map was made from other code."""
     if not cov or cov.get("sha256") != hashlib.sha256(src.encode()).hexdigest():
         return []
-    hit = {i for n in range(first, last + 1) for i in cov["lines"].get(str(n), ())}
+    hit = {i for n in ("*", *range(first, last + 1)) for i in cov["lines"].get(str(n), ())}
     return [cov["tests"][i] for i in sorted(hit)]
 
 

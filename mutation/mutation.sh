@@ -22,8 +22,8 @@
 #   mutation_env()         optional; called once HOME points into the throwaway home, to point more tools into it
 #
 # Writes .mutation/report.jsonl: `cosmic-ray dump` of the sessions just run, and records in the same form for the
-# shell scripts, which mutant-triage reads; and .mutation/coverage.json, which tests run each line of the mutated
-# files (mutation_select.py merge). Each file's results go to .mutation/partial.jsonl as soon as it finishes; only a
+# shell scripts, which mutant-triage reads; and .mutation/test-map.tsv, which tests run each line of the
+# mutated files (per-test-map.md). Each file's results go to .mutation/partial.jsonl as soon as it finishes; only a
 # run that finishes every file moves that to report.jsonl, so a failed run keeps what finished without leaving a
 # partial report where mutant-triage would take it for a whole one.
 #
@@ -102,7 +102,7 @@ for f in "${files[@]}"; do
   fi
 done
 # From an earlier run; mutant-triage would take them for this one's.
-rm -f "$out/report.jsonl" "$out/coverage.json" "$out/shell.jsonl"
+rm -f "$out/report.jsonl" "$out/test-map.tsv" "$out/coverage.json" "$out/shell.jsonl"  # coverage.json: older runs
 : >"$out/partial.jsonl"
 # The run uses a copy of the harness's helpers, so a repo can mutate the harness itself: cosmic-ray edits
 # mutation_select.py in place while it is the test command of that very run.
@@ -162,7 +162,7 @@ trap 'stop_child; exit 143' TERM
 add_partial() {  # append the output of "$@" to partial.jsonl, replacing the file whole so a stop leaves no half line
   { cat "$out/partial.jsonl"; "$@" 9>&-; } >"$out/partial.jsonl.tmp"
   mv "$out/partial.jsonl.tmp" "$out/partial.jsonl"
-  [ ${#maps[@]} -eq 0 ] || python3 "$harness/mutation_select.py" merge "$out/coverage.json" "${maps[@]}" 9>&-
+  [ ${#maps[@]} -eq 0 ] || python3 "$harness/mutation_select.py" merge "$out/test-map.tsv" "${maps[@]}" 9>&-
 }
 pending() {  # how many mutants of session $1 are still to run
   python3 -c 'import sys
@@ -177,7 +177,7 @@ for f in "${files[@]}"; do
     shell_roots[$r]="${shell_roots[$r]:+${shell_roots[$r]} }$f"
     continue
   fi
-  names=${TESTS[$f]}
+  read -r -d '' -a names <<<"${TESTS[$f]}" || true  # may span lines, which a TOML string can't
   use_root "$f"
   mod=$f
   if [[ $f != *.py ]]; then
@@ -191,7 +191,7 @@ for f in "${files[@]}"; do
 module-path = "$mod"
 timeout = ${TIMEOUT[$f]:-$DEFAULT_TIMEOUT}.0
 excluded-modules = []
-test-command = "python3 $harness/mutation_select.py run $out/$name.cov.json $f $out/$name.orig"
+test-command = "python3 $harness/mutation_select.py run $out/$name.map.tsv $f $out/$name.orig ${names[*]}"
 [cosmic-ray.distributor]
 name = "local"
 EOF
@@ -204,9 +204,8 @@ EOF
   # A --since run with nothing left to run on this file needs no map or exec; its skipped mutants still go in the
   # report.
   if [ -z "$since" ] || [ "$(pending "$out/$name.sqlite")" -gt 0 ]; then
-    # shellcheck disable=SC2086 # names is a list of unittest names
-    background - python3 "$harness/mutation_select.py" map "$out/$name.cov.json" "$f" $names
-    maps+=("$out/$name.cov.json")
+    background - python3 "$harness/mutation_select.py" map "$out/$name.map.tsv" "$f" "${names[@]}"
+    maps+=("$out/$name.map.tsv")
     background "$MEMORY_KIB" cosmic-ray exec "$out/$name.toml" "$out/$name.sqlite"
   fi
   cur=
@@ -218,7 +217,7 @@ for r in "${!shell_roots[@]}"; do
   use_root "${shell[0]}"
   background - python3 "$harness/shell_mutation.py" run "$out" ${since:+--since "$since"} --root "$r" "${shell[@]}"
   for f in "${shell[@]}"; do
-    maps+=("$out/${f//\//_}.cov.json")
+    maps+=("$out/${f//\//_}.map.tsv")
   done
   add_partial cat "$out/shell.jsonl"
 done

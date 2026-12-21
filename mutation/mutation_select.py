@@ -1,8 +1,10 @@
 """Run only the tests that execute a mutant's line, for mutation.sh.
 
-    python3 mutation_select.py map MAP FILE TEST...   which of the unittest names TEST... run each line of FILE
-    python3 mutation_select.py run MAP FILE ORIG      cosmic-ray's test command for one mutant of FILE
-    python3 mutation_select.py merge OUT MAP...       one coverage file for mutant-triage
+    python3 mutation_select.py map MAP FILE TEST...       which of the unittest names TEST... run each line of FILE
+    python3 mutation_select.py run MAP FILE ORIG TEST...  cosmic-ray's test command for one mutant of FILE
+    python3 mutation_select.py merge OUT MAP...           one map for mutant-triage
+
+A map is a per-test map (per_test_map.py, per-test-map.md).
 
 `map` runs the tests once on the unmutated code under coverage.py, with each test's id as the coverage context.
 Python processes a test starts (a `bin/` script run through subprocess) are measured too: sitecustomize starts
@@ -13,14 +15,15 @@ is charged to every test, since all of them import the module. It exits 1 if a t
 mutation.sh keeps, and runs only the tests that execute them, unittest's stderr into stdout (cosmic-ray keeps
 only stdout, and its FAIL:/ERROR: lines name the killers). If no test runs them it prints NO_COVERAGE and exits 0;
 mutant-triage reads that as "not covered", not as a survivor. With no difference (cosmic-ray's baseline) or a
-map made from other code, it runs every test.
+map made from other code, it runs every test: TEST..., the names the map was made with.
 """
 
 import difflib
 import hashlib
-import json
 import os
 import sys
+
+import per_test_map
 
 NO_COVERAGE = "mutation_select: no test runs the mutated line"  # mutant-triage matches this text
 OUTSIDE = ("", "-")  # coverage contexts of code run outside any test
@@ -97,6 +100,8 @@ def build_map(path, names):
             cov.switch_context("-")
 
     unittest.TestCase.run = run
+    # When a repo mutates the harness itself, its tests must import the repo's copy, which is measured, not this one.
+    sys.modules.pop("per_test_map", None)
     try:
         cov.start()
         suite = unittest.defaultTestLoader.loadTestsFromNames(names)
@@ -116,8 +121,7 @@ def build_map(path, names):
         if os.path.realpath(mf) == real:
             for line, ctxs in cd.contexts_by_lineno(mf).items():
                 by_line.setdefault(line, set()).update(ctxs)
-    return {"file": path, "sha256": digest(read(path)), "names": names, "tests": ids,
-            "lines": {str(n): t for n, t in sorted(line_tests(by_line, ids).items())}}
+    return per_test_map.from_lines(path, digest(read(path)), ids, line_tests(by_line, ids))
 
 
 def mutated_lines(orig, now):
@@ -130,35 +134,27 @@ def mutated_lines(orig, now):
     return lines
 
 
-def select(cmap, lines):
-    """Test ids that run any of lines, in run order."""
-    hit = set()
-    for n in lines:
-        hit.update(cmap["lines"].get(str(n), ()))
-    return [cmap["tests"][i] for i in sorted(hit)]
-
-
 def run_tests(names):
     sys.stdout.flush()
     os.dup2(1, 2)
     os.execvp(sys.executable, [sys.executable, "-m", "unittest", "-q", *names])
 
 
-def cmd_run(map_path, path, orig_path):
-    cmap = json.loads(read(map_path))
+def cmd_run(map_path, path, orig_path, *names):
+    files, tests = per_test_map.load(map_path)
     orig, now = read(orig_path), read(path)
     lines = mutated_lines(orig, now)
-    if not lines or digest(orig) != cmap["sha256"]:
+    if not lines or digest(orig) != files.get(path):
         if lines:
             print(f"mutation_select: {map_path} was made from other code; running every test")
-        run_tests(cmap["names"])
-    ids = select(cmap, lines)
+        run_tests(names)
+    ids = per_test_map.reaching(files, tests, path, lines)
     where = f"{path}:{','.join(map(str, sorted(lines)))}"
     if not ids:
         print(f"{NO_COVERAGE} ({where})")
         return 0
-    print(f"mutation_select: {len(ids)} of {len(cmap['tests'])} tests run {where}")
-    run_tests(cmap["names"] if len(ids) == len(cmap["tests"]) else ids)
+    print(f"mutation_select: {len(ids)} of {len(tests)} tests run {where}")
+    run_tests(names if set(tests).issubset(ids) else ids)
 
 
 def main(argv):
@@ -169,20 +165,15 @@ def main(argv):
         if cmap is None:
             print(f"mutation_select: tests fail on the unmutated {path}; no map written", file=sys.stderr)
             return 1
-        with open(out, "w") as f:
-            json.dump(cmap, f)
-        print(f"mutation_select: {path}: {len(cmap['lines'])} lines run by {len(cmap['tests'])} tests")
+        files, tests = cmap
+        per_test_map.save(out, files, tests)
+        print(f"mutation_select: {path}: mapped to {len(tests)} tests")
         return 0
     if cmd == "run":
         return cmd_run(*args)
     if cmd == "merge":
         out, *maps = args
-        files = {}
-        for m in maps:
-            cmap = json.loads(read(m))
-            files[cmap["file"]] = {k: cmap[k] for k in ("sha256", "tests", "lines")}
-        with open(out, "w") as f:
-            json.dump({"files": files}, f)
+        per_test_map.save(out, *per_test_map.merge(per_test_map.load(m) for m in maps))
         return 0
     print(__doc__, file=sys.stderr)
     return 2

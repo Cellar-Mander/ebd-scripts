@@ -18,8 +18,8 @@ per-test file, and runs the whole suite there once (`trace`, a child process) to
 The suite is every tests/test*.py under DIR (default .), run from DIR in the copy with DIR first on PYTHONPATH, so
 test ids read tests.test_x.Class.test. Then for each mutant on a line changed since REV (every line without
 --since) it runs only the tests that run that line, in the copy, capped by run_capped(). It writes OUT/shell.jsonl,
-records in the form `cosmic-ray dump` writes (mutant-triage reads them), and OUT/<file>.cov.json, a
-mutation_select.py map of each FILE.
+records in the form `cosmic-ray dump` writes (mutant-triage reads them), and OUT/<file>.map.tsv, a
+per-test map (per_test_map.py) of each FILE.
 """
 
 import argparse
@@ -38,6 +38,7 @@ import unittest
 # The harness's helpers sit beside this script; a test that loads it by path has no such sys.path entry.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mutation_filter
+import per_test_map
 
 TRACE = re.compile(r"^\++([^:\n]+):(\d+): ", re.MULTILINE)
 HEREDOC = re.compile(r"(?<!<)<<(-?)\s*(['\"]?)([\w.-]+)\2")
@@ -238,15 +239,14 @@ def record(job, rel, n, mutator, occurrence, a, b, old_line, rep, outcome, outpu
 
 
 def coverage_map(rel, src, unit_of, hits, tests):
-    """A mutation_select.py map of rel: every line of a unit is run by the tests that run any of its lines."""
+    """The per-test map of rel: every line of a unit is run by the tests that run any of its lines."""
     index = {t: i for i, t in enumerate(tests)}
     lines = {}
     for u in {tuple(u) for u in unit_of.values()}:
         run = set().union(*(hits.get(n, set()) for n in u))
         for n in u if run else ():
             lines[n] = sorted(index[t] for t in run)
-    return {"file": rel, "sha256": hashlib.sha256(src.encode()).hexdigest(), "names": [], "tests": tests,
-            "lines": {str(n): t for n, t in sorted(lines.items())}}
+    return per_test_map.from_lines(rel, hashlib.sha256(src.encode()).hexdigest(), tests, lines)
 
 
 def cmd_trace(state):
@@ -329,8 +329,8 @@ def cmd_run(out, since, files, test_root=os.curdir):
         src = srcs[rel]
         src_lines = src.splitlines()
         mutants, unit_of = plan(src, changed_lines(root, rel, since, len(src_lines)))
-        with open(os.path.join(out, rel.replace("/", "_") + ".cov.json"), "w") as f:
-            json.dump(coverage_map(rel, src, unit_of, hits[rel], passed), f)
+        per_test_map.save(os.path.join(out, rel.replace("/", "_") + ".map.tsv"),
+                          *coverage_map(rel, src, unit_of, hits[rel], passed))
         print(f"shell_mutation: {rel}: {len(mutants)} mutants on changed lines", flush=True)
         occurrences = {}
         for n, mutator, a, b, rep in mutants:
