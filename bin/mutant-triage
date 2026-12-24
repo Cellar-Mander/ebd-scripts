@@ -6,7 +6,10 @@
                                                         caught mutants that a suppression now hides
     mutant-triage run NAME                              full run (mutation_run=), kept as NAME
     mutant-triage snapshot NAME [REPORT]                keep the newest (or given) report as NAME
-    mutant-triage rerun FILE[:LINE]                     run one file's mutants (mutation_rerun=)
+    mutant-triage rerun FILE[:LINES]                    run one file's mutants (mutation_rerun=), or only
+                                                        those on LINES, such as 12, 10-20 or 3,10-20
+    mutant-triage rerun --since REV                     only those on the lines this branch changed since REV,
+                                                        in every file (needs {target} in mutation_rerun=)
     mutant-triage record KEY... OUTCOME [--note TEXT]   killed, suppressed, follow-up or spec
     mutant-triage summary BEFORE AFTER                  every survivor's outcome, as Markdown
     mutant-triage redundant [REPORT] [--rows] [--test TEXT]  tests that kill no mutant, kill only mutants
@@ -33,6 +36,9 @@ the author, with the text after `# pragma: no mutate` as its reason.
 A test-map.tsv next to a cosmic-ray dump (the mutation harness, mutation/ here, writes it) says which tests
 run each mutant's lines, as Stryker's coveredBy does, and is kept with the report too. A mutant
 whose recorded output says no test ran it counts as NoCoverage, not as a survivor.
+A run limited to some lines or files lists the mutants it left out. They count as not run, never as
+caught or suppressed: list, snapshot, diff and plan new say how many there are, and plan verify calls
+their rows not checked.
 
 A plan says what will become of each survivor before any code changes. `plan show` sums it up once every
 row has an action and a note, with an id made from its rows: kills and simplifications as counts, each suppression with
@@ -50,6 +56,9 @@ Per-project settings in .claude/checks (key=value):
   mutation_rerun=CMD   one file's mutants; {file} (repo-relative path), {name} (file name) and
                        {line} are filled in, e.g.
                        cd Core.Tests && dotnet stryker --mutate "**/{name}" --reporter json
+                       {target} is what rerun was given, FILE, FILE:LINES or --since REV, for a command
+                       that takes those (the mutation harness, mutation/mutation.sh). Without {target} the
+                       command runs as it is, and FILE:LINES only limits what is listed
   mutation_report=GLOBS  where reports land (default: Stryker .NET, JS and Scala layouts)
   spec=PATH            the spec or design doc that triage checks behaviour against
 """
@@ -60,6 +69,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -74,7 +84,7 @@ CAUGHT = ("Killed", "Timeout")
 # Ignored by Stryker itself rather than by a comment or config the author wrote.
 TOOL_FILTER = re.compile(r"^Removed by .* filter$")
 # Not mutated in this run at all (a --mutate or --since run): leave these out of comparisons.
-OUT_OF_SCOPE = re.compile(r"mutate filter|since filter|not changed", re.IGNORECASE)
+OUT_OF_SCOPE = re.compile(r"mutate filter|since filter|line filter|not changed", re.IGNORECASE)
 OUTCOMES = ("killed", "suppressed", "follow-up", "spec")
 WHOLE_LINE_COMMENT = re.compile(r"^\s*//.*$", re.MULTILINE)
 SLASH_COMMENT = re.compile(r"//.*$", re.MULTILINE)
@@ -82,6 +92,7 @@ PY_COMMENT = re.compile(r"#.*$", re.MULTILINE)
 # cr-filter-pragma skips a mutant whose last line matches .*#.*pragma:.*no mutate.*
 PRAGMA = re.compile(r"#.*pragma:.*no mutate\s*:?\s*(.*)")
 SAFE_PATH = re.compile(r"^[\w./@+-]+$")
+LINES = re.compile(r"[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*")
 
 
 def norm(text):
@@ -136,6 +147,19 @@ class Mutant:
 
     def out_of_scope(self):
         return self.status == "Ignored" and bool(OUT_OF_SCOPE.search(self.reason))
+
+
+def tested(mutants):
+    return any(m.status not in ("Ignored", "CompileError", "Pending") for m in mutants)
+
+
+def left_out(mutants):
+    """What to say about a report of a run limited to some lines or files, or "" for a whole one."""
+    n = sum(m.out_of_scope() for m in mutants.values())
+    if not n:
+        return ""
+    return (f"Not a whole result: this run was limited to some lines or files and left {n} mutant(s) out"
+            + ("." if tested(mutants.values()) else "; it ran none, so nothing was tested."))
 
 
 def offsets(source):
@@ -333,6 +357,8 @@ def cr_status(result, last_line):
     if not result:
         return "Pending", "not run yet"
     worker, test = result.get("worker_outcome"), result.get("test_outcome")
+    if (result.get("output") or "").startswith(NOT_ON_LINES):
+        return "Ignored", "Removed by line filter"
     if worker == "skipped":  # pragma: no mutate: no worker outcome sorts after skipped (>=)
         m = PRAGMA.search(last_line)
         return ("Ignored", m.group(1).strip() or "pragma: no mutate") if m else ("Ignored", "Removed by cosmic-ray filter")
@@ -348,6 +374,8 @@ def cr_status(result, last_line):
 # What mutation/mutation_select.py prints, and exits 0 after, when no test runs a mutant's line: cosmic-ray records a
 # survivor, but no test ran the mutant.
 NO_COVERAGE = "mutation_select: no test runs the mutated line"
+# How mutation/mutation_filter.py's reasons for skipping a mutant start: its line was not among those to mutate.
+NOT_ON_LINES = "Not on a line "
 UNITTEST_FAILURE = re.compile(r"^(FAIL|ERROR): (\w+) \(([\w.]+)\)", re.MULTILINE)
 
 
@@ -485,6 +513,12 @@ def context(m, sources, n):
     return [f"      {'>' if i == m.line else ' '}{i:5} {lines[i - 1]}" for i in range(lo, hi + 1)]
 
 
+def note(mutants, name=""):
+    """Prints left_out(), if there is anything to say, about the report called name."""
+    if text := left_out(mutants):
+        print(f"{name}: {text}" if name else text)
+
+
 def cmd_list(a, root, cfg):
     path = resolve(a.report, root, cfg)
     mutants, sources, _ = load(path, root)
@@ -494,6 +528,7 @@ def cmd_list(a, root, cfg):
     print(f"{path}: {sum(m.status == 'Survived' for m in mutants.values())} survived, "
           f"{sum(m.status == 'NoCoverage' for m in mutants.values())} no coverage"
           + (f", {len(shown)} without a recorded outcome" if not a.all else ""))
+    note(mutants)  # after the first line, which mutation-wait reads
     for m in shown:
         tag = "survived" if m.status == "Survived" else "NO COVERAGE"  # pragma: no mutate: status is Survived or NoCoverage here (>=)
         rec = done.get(m.key)
@@ -583,6 +618,8 @@ def cmd_diff(a, root, cfg):
                else "put the comment on its own line just before the condition")
         print(f"A suppression above covers mutants the tests caught. Narrow it ({how}), or, for that condition's "
               "own mutants, confirm each with `mutant-triage record KEY suppressed --note <why>`.")
+    for name, side in ((a.before, old), (a.after, new)):
+        note(side[0], name)
     if not any(groups.values()):
         print("No survivor, uncovered or caught mutant changed status.")
     return 1 if unconfirmed or groups["regressed"] else 0
@@ -609,6 +646,14 @@ def run(cmd, root):
     return subprocess.run(["bash", "-c", cmd], cwd=root, check=False).returncode
 
 
+def run_for_report(cmd, root, cfg):
+    """Runs cmd: its exit code, and the newest report written since it started, or None."""
+    # File times come from a coarser clock than time.time(), so a report written at once can look a few ms older.
+    start = time.time() - 1
+    rc = run(cmd, root)
+    return rc, newest_report(root, cfg, since=start)
+
+
 def keep(name, path, root):
     if not re.match(r"^[\w.-]+$", name):
         sys.exit(f"mutant-triage: {name!r}: use letters, digits, '.', '_' or '-'")
@@ -622,16 +667,14 @@ def keep(name, path, root):
     with open(dest, "w", encoding="utf-8") as out:
         out.write(text)
     print(f"mutant-triage: kept {path} as {name!r}")
+    note(load(dest, root)[0])
 
 
 def cmd_run(a, root, cfg):
     cmd = cfg.get("mutation_run")
     if not cmd:
         sys.exit("mutant-triage: set mutation_run= in .claude/checks")
-    # File times come from a coarser clock than time.time(), so a report written at once can look a few ms older.
-    start = time.time() - 1
-    rc = run(cmd, root)
-    path = newest_report(root, cfg, since=start)
+    rc, path = run_for_report(cmd, root, cfg)
     if not path:
         sys.exit(f"mutant-triage: the run (exit {rc}) wrote no JSON report matching mutation_report=")
     keep(a.name, path, root)
@@ -643,33 +686,73 @@ def cmd_snapshot(a, root, cfg):
     return 0
 
 
+def line_spans(spec):
+    """[(first, last)] of LINES, or None if it isn't valid."""
+    if not LINES.fullmatch(spec):
+        return None
+    spans = [(int(a), int(b or a)) for a, _, b in (part.partition("-") for part in spec.split(","))]
+    return spans if all(1 <= a <= b for a, b in spans) else None
+
+
+def rerun_since(rev, cmd, root, cfg):
+    """rerun --since REV: runs the mutants on the lines the branch changed, and lists what survived."""
+    if "{target}" not in cmd:
+        sys.exit("mutant-triage: rerun --since needs a mutation_rerun= with {target}, for a command that takes --since "
+                 "REV (the mutation harness)")
+    if not rev or rev.startswith("-"):
+        sys.exit(f"mutant-triage: {rev!r} is not a revision; rerun takes FILE, FILE:LINES or --since REV")
+    rc, path = run_for_report(cmd.replace("{target}", f"--since {shlex.quote(rev)}"), root, cfg)
+    if not path and not rc:
+        print(f"No file that the run covers changed since {rev}, so nothing was tested.")
+        return 0
+    if not path:
+        sys.exit(f"mutant-triage: the rerun (exit {rc}) wrote no JSON report matching mutation_report=")
+    mutants, _, _ = load(path, root)
+    ran = sorted((m for m in mutants.values() if m.status != "Ignored"), key=lambda m: (m.file, m.line, m.col))
+    print(f"{path}: {len(ran)} mutant(s) on the lines changed since {rev}"
+          + "".join(f", {n} {status}" for status, n in sorted(Counter(m.status for m in ran).items())))
+    for m in ran:
+        if m.status in OPEN:
+            print(f"  {m.key}  {m.where}  {m.status}  {describe(m)}")
+    if not tested(ran):
+        print("  No mutant was run there, so nothing was tested.")
+    return 0
+
+
 def cmd_rerun(a, root, cfg):
     cmd = cfg.get("mutation_rerun")
     if not cmd:
         sys.exit("mutant-triage: set mutation_rerun= in .claude/checks")
-    file, _, line = a.target.partition(":")
-    if not SAFE_PATH.match(file) or (line and not line.isdigit()):
-        sys.exit(f"mutant-triage: {a.target!r} is not FILE or FILE:LINE")
-    if "{line}" in cmd and not line:
+    if not a.target:
+        return rerun_since(a.since or "", cmd, root, cfg)
+    file, colon, line = a.target.partition(":")
+    spans = line_spans(line) if colon else []
+    if not SAFE_PATH.match(file) or spans is None:
+        sys.exit(f"mutant-triage: {a.target!r} is not FILE or FILE:LINES (LINES: 12, 10-20 or 3,10-20)")
+    if "{line}" in cmd and not line.isdigit():
         sys.exit("mutant-triage: mutation_rerun= uses {line}; give FILE:LINE")
-    cmd = cmd.replace("{file}", file).replace("{name}", os.path.basename(file)).replace("{line}", line)
-    # File times come from a coarser clock than time.time(), so a report written at once can look a few ms older.
-    start = time.time() - 1
-    rc = run(cmd, root)
-    path = newest_report(root, cfg, since=start)
+    limited = "{target}" in cmd and bool(spans)
+    cmd = (cmd.replace("{target}", a.target).replace("{file}", file).replace("{name}", os.path.basename(file))
+           .replace("{line}", line))
+    rc, path = run_for_report(cmd, root, cfg)
     if not path:
         sys.exit(f"mutant-triage: the rerun (exit {rc}) wrote no JSON report matching mutation_report=")
     mutants, _, _ = load(path, root)
     name = os.path.basename(file)
     mine = sorted((m for m in mutants.values() if os.path.basename(m.file) == name and not m.out_of_scope()),
                   key=lambda m: (m.line, m.col))
-    if line:
-        mine = [m for m in mine if m.line == int(line)]
-    print(f"{path}: {name}" + (f" line {line}" if line else ""))
+    if spans:  # a run limited to these lines also ran the mutants that start above one and reach it
+        mine = [m for m in mine if any(first <= m.line + (m.original.count("\n") if limited else 0) and m.line <= last
+                                       for first, last in spans)]
+    print(f"{path}: {name}" + (f" line{'' if line.isdigit() else 's'} {line}" if line else ""))
     for m in mine:
         if m.status != "CompileError":
             print(f"  {m.key}  {m.where}  {m.status}  {describe(m)}" + (f"  ({m.reason})" if m.reason else "")
                   + (f"  killed by {', '.join(sorted(map(short_test, m.killed_by)))}" if m.killed_by else ""))
+    if not tested(mine):
+        print("  No mutant was run there, so nothing was tested.")
+    if limited:
+        note(mutants)
     return 0
 
 
@@ -711,7 +794,8 @@ def cmd_summary(a, root, cfg):
         elif n and n.ignored_by_author():
             rows["suppressed"].append((b, n.reason))
         else:
-            rows["untriaged"].append((b, "no longer mutated" if not n else n.status))
+            rows["untriaged"].append((b, "no longer mutated" if not n else
+                                      "left out of that run" if n.out_of_scope() else n.status))
     total = sum(len(v) for v in rows.values())
     print(f"{total} survivors and uncovered mutants ({sum(b.status == 'NoCoverage' for v in rows.values() for b, _ in v)}"  # pragma: no mutate: status is Survived or NoCoverage here (<=)
           " uncovered):\n")
@@ -868,6 +952,7 @@ def plan_new(a, root, cfg, plans):
     save_state("plans.json", plans)
     print(f"Plan started from {a.report!r}: {len(rows)} mutant(s) to give an action. Edit nothing in the "
           "repository until the user approves it.")
+    note(new[0])
     for r in rows:
         print(f"{r['key']}  {r['where']}{r['tag']}  {r['mutant']}" + (f"  [{r['action']}: {r['note']}]" if r["action"]
                                                                       else ""))
@@ -1159,14 +1244,18 @@ def on_changed(m, lines):
     return bool(lines.get(m.file, set()).intersection(span))
 
 
-def test_verdict(group, kills, covers, unmutated):
+def test_verdict(group, kills, covers, unmutated, partly=()):
     """unmutated: changed product files the run didn't mutate. A test that reached no mutant may test one of them,
-    so its silence says nothing."""
+    so its silence says nothing. partly: files with mutants on changed lines that the run left out; any test may kill
+    those."""
     if group == "cant_tell":
         return "can't tell (revert-check couldn't say); not counted as a pass"
     if group in FAILS_ON_REVERT:
         if kills:
             return "checks the change"
+        if partly:
+            return (f"can't tell: kills no mutant here, but this run left out mutants on changed lines of "
+                    f"{', '.join(partly)}; not counted as a pass")
         if unmutated and not covers:
             return (f"can't tell: kills no mutant here, but may test {', '.join(unmutated)}, which this run didn't "
                     "mutate; not counted as a pass")
@@ -1203,9 +1292,12 @@ def cmd_tests(a, root, cfg):
     lines, deleted, unmutated = changed_scope(rc, files)
     scoped = sorted((m for m in mutants.values() if on_changed(m, lines) and not m.out_of_scope()
                      and m.status not in ("Ignored", "CompileError")), key=lambda m: (m.file, m.line, m.col))
+    partly = sorted({m.file for m in mutants.values() if m.out_of_scope() and on_changed(m, lines)})
     tests = rc.get("tests") or []
     print(f"mutant-triage tests: {len(scoped)} mutant(s) on the lines changed since {rc.get('base')} "
           f"({rc['merge_base'][:8]}), from {path}, joined with revert-check for {len(tests)} new or changed test(s).")
+    if partly:
+        note(mutants)
     # A NoCoverage mutant also says coverage was measured, even if no mutant was covered.
     records_coverage = any(m.covered_by or m.status == "NoCoverage" for m in mutants.values())
 
@@ -1224,7 +1316,7 @@ def cmd_tests(a, root, cfg):
         else:
             reach = "reaches none" if records_coverage else "kills none (this report doesn't record coverage)"
         print(f"  {t['name']}  {t['path']}:{t['line']}  revert-check: {t['group']}; mutants: {reach}")
-        print(f"    -> {test_verdict(t['group'], kills, covers, unmutated)}")
+        print(f"    -> {test_verdict(t['group'], kills, covers, unmutated, partly)}")
 
     weak = [m for m in scoped if m.status in ("Timeout", "RuntimeError")]
     if weak:
@@ -1387,7 +1479,9 @@ def main(argv=None):
     s.add_argument("name")
     s.add_argument("report", nargs="?")
     s = sub.add_parser("rerun", help="one file's mutants via mutation_rerun=")
-    s.add_argument("target", metavar="FILE[:LINE]")
+    s = s.add_mutually_exclusive_group()
+    s.add_argument("target", nargs="?", metavar="FILE[:LINES]")
+    s.add_argument("--since", metavar="REV", help="only the lines this branch changed since REV, in every file")
     s = sub.add_parser("record", help="record KEY... OUTCOME")
     s.add_argument("args", nargs="+", metavar="KEY... OUTCOME")
     s.add_argument("--note", help="reason, follow-up task ref, or link to the spec question")

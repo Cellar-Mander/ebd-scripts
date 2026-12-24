@@ -1,11 +1,16 @@
-"""Skip the mutants of a cosmic-ray session that touch no line changed since a git revision.
+"""Skip the mutants of a cosmic-ray session that touch no line changed since a git revision, or no given line.
 
     python3 mutation_filter.py SESSION FILE REV
+    python3 mutation_filter.py SESSION FILE --lines LINES
+    python3 mutation_filter.py --check FILE LINES          exit 2, saying why, if FILE doesn't have those LINES
+
+LINES are line numbers and ranges, separated by commas: 12, 10-20 or 3,10-20.
 
 FILE is the real path of the session's module, so a `bin/` script mutated through a `.mutation/<name>.py`
 link is diffed under its own name (cosmic-ray's cr-filter-git compares the link path and skips everything).
-Run it after `cosmic-ray init`, before `cosmic-ray exec`; mutation.sh --since does. A file renamed since REV is
-diffed against its old path, so only the lines the rename changed count (6b00c796).
+Run it after `cosmic-ray init`, before `cosmic-ray exec`; mutation.sh does, for --since and
+FILE:LINES. A file renamed since REV is diffed against its old path, so only the lines the rename changed count
+(6b00c796).
 """
 
 import os
@@ -14,7 +19,10 @@ import subprocess
 import sys
 
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+LINES = re.compile(r"[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*")
+# Why a mutant was skipped. mutant-triage tells these from a suppression by their common start.
 REASON = "Not on a line changed since the base revision"
+NOT_GIVEN = "Not on a line given to this run"
 
 
 def changed_lines(diff):
@@ -46,6 +54,30 @@ def diff_since(rev, path, cwd=None):
                           check=True, capture_output=True, text=True).stdout
 
 
+def given_lines(spec, path):
+    """The line numbers that LINES names in the file `path`, or a ValueError saying what is wrong with them."""
+    if not LINES.fullmatch(spec):
+        raise ValueError(f"{path}:{spec}: lines are numbers and ranges separated by commas, such as 3,10-20")
+    with open(path, encoding="utf-8") as f:
+        count = sum(1 for _ in f)
+    lines = set()
+    for part in spec.split(","):
+        first, _, last = part.partition("-")
+        first, last = int(first), int(last or first)
+        if not 1 <= first <= last:
+            raise ValueError(f"{path}:{spec}: {part} is not a range of lines: they count from 1, lowest first")
+        if last > count:
+            raise ValueError(f"{path}:{spec}: {part} is past the end of the file, which has {count} lines")
+        lines.update(range(first, last + 1))
+    return lines
+
+
+def summary(path, kept, total, given):
+    """What a run limited to some lines says about one file. given: they were named, not taken from a diff."""
+    return (f"{path}: {kept} of {total} mutants on {'the given' if given else 'changed'} lines"
+            + ("" if kept else ": nothing to test there"))
+
+
 def unchanged_jobs(items, lines):
     """Job ids of work items none of whose mutations spans a line in `lines`."""
     return [item.job_id for item in items
@@ -53,17 +85,27 @@ def unchanged_jobs(items, lines):
 
 
 def main(argv):
-    session, path, rev = argv
+    if "--check" in argv:
+        _, path, spec = argv
+        try:
+            given_lines(spec, path)
+        except (OSError, ValueError) as e:
+            print(f"mutation.sh: {e}", file=sys.stderr)
+            return 2
+        return 0
+    session, path, *option, limit = argv
+    given = "--lines" in option
     from cosmic_ray.work_db import WorkDB, use_db
     from cosmic_ray.work_item import WorkerOutcome, WorkResult
 
-    lines = changed_lines(diff_since(rev, path))
+    lines = given_lines(limit, path) if given else changed_lines(diff_since(limit, path))
     with use_db(session, WorkDB.Mode.open) as db:
         items = db.pending_work_items
         skip = unchanged_jobs(items, lines)
         if skip:
-            db.set_multiple_results(skip, WorkResult(output=REASON, worker_outcome=WorkerOutcome.SKIPPED))
-    print(f"mutation_filter: {path}: {len(items) - len(skip)} of {len(items)} mutants on changed lines")
+            db.set_multiple_results(skip, WorkResult(output=NOT_GIVEN if given else REASON,
+                                                       worker_outcome=WorkerOutcome.SKIPPED))
+    print(f"mutation_filter: {summary(path, len(items) - len(skip), len(items), given)}")
     return 0
 
 

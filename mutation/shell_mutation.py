@@ -11,14 +11,15 @@
 
 The run that uses them, for mutation.sh (run from the repo root, FILE repo-relative):
 
-    python3 shell_mutation.py run OUT [--since REV] [--root DIR] FILE...
+    python3 shell_mutation.py run OUT [--since REV] [--lines FILE:LINES]... [--root DIR] FILE...
 
 copies the working tree to OUT/shell/repo, puts a line after each FILE's shebang that turns on xtrace into a
 per-test file, and runs the whole suite there once (`trace`, a child process) to learn which tests run each line.
 The suite is every tests/test*.py under DIR (default .), run from DIR in the copy with DIR first on PYTHONPATH, so
-test ids read tests.test_x.Class.test. Then for each mutant on a line changed since REV (every line without
---since) it runs only the tests that run that line, in the copy, capped by run_capped(). It writes OUT/shell.jsonl,
-records in the form `cosmic-ray dump` writes (mutant-triage reads them), and OUT/<file>.map.tsv, a
+test ids read tests.test_x.Class.test. Then for each mutant on a line changed since REV, or on the LINES
+given for its FILE (mutation_filter.py; every line without either), it runs only the tests that run that line, in the
+copy, capped by run_capped(). It writes OUT/shell.jsonl, records in the form `cosmic-ray dump` writes (mutant-triage
+reads them), with the mutants on other lines as skipped, so the report can't pass for a whole file's, and OUT/<file>.map.tsv, a
 per-test map (per_test_map.py) of each FILE.
 """
 
@@ -199,8 +200,10 @@ def copy_tree(root, dest):
             shutil.copy2(src, dst)
 
 
-def changed_lines(root, rel, since, n_lines):
-    """Lines of rel changed since the revision since (every line if since is None)."""
+def changed_lines(root, rel, since, n_lines, spec=None):
+    """Lines of rel that spec names, or that changed since the revision since (every line without either)."""
+    if spec:
+        return mutation_filter.given_lines(spec, os.path.join(root, rel))
     if since is None:
         return set(range(1, n_lines + 1))
     return mutation_filter.changed_lines(mutation_filter.diff_since(since, rel, root))
@@ -212,15 +215,13 @@ def mutate(src, n, a, b, rep):
     return "".join(lines)
 
 
-def plan(src, lines):
-    """(line, mutator, start column, end column, replacement) for each mutant on the given lines of src that
-    bash -n accepts, and {line: its unit} for every line in a unit."""
+def plan(src):
+    """(line, mutator, start column, end column, replacement) for each mutant of src that bash -n accepts, and
+    {line: its unit} for every line in a unit."""
     text_lines = src.splitlines()
     unit_of = {n: u for u in units(src) for n in u}
     out = []
-    for n in sorted(lines):
-        if n not in unit_of:
-            continue
+    for n in sorted(unit_of):
         for mutator, a, b, rep in line_mutants(text_lines[n - 1], len(unit_of[n]) == 1):
             if parses(mutate(src, n, a, b, rep)):
                 out.append((n, mutator, a, b, rep))
@@ -228,13 +229,14 @@ def plan(src, lines):
 
 
 def record(job, rel, n, mutator, occurrence, a, b, old_line, rep, outcome, output):
-    """One `cosmic-ray dump` line: [work item, result]."""
+    """One `cosmic-ray dump` line: [work item, result]. outcome None: the mutant was skipped, and output says why."""
     new_line = old_line[:a] + rep + old_line[b:]
     diff = f"--- a/{rel}\n+++ b/{rel}\n@@ -{n} +{n} @@\n-{old_line}\n+{new_line}\n"
     work = {"job_id": job, "mutations": [{"module_path": rel, "operator_name": f"shell/{mutator}",
                                           "occurrence": occurrence, "start_pos": [n, a], "end_pos": [n, b],
                                           "operator_args": {}}]}
-    result = {"worker_outcome": "normal", "output": output, "test_outcome": outcome, "diff": diff}
+    result = {"worker_outcome": "normal" if outcome else "skipped", "output": output, "test_outcome": outcome,
+              "diff": diff if outcome else None}
     return json.dumps([work, result])
 
 
@@ -292,7 +294,9 @@ def suite_env(root, suite):
     return dict(os.environ, PYTHONPATH=os.pathsep.join([suite, *outside]))
 
 
-def cmd_run(out, since, files, test_root=os.curdir):
+def cmd_run(out, since, files, test_root=os.curdir, lines=None):
+    """lines: {file: LINES} for the files limited to those."""
+    lines = lines or {}
     if not have_user_systemd():
         print("shell_mutation: needs `systemd-run --user --scope` (a user systemd session) to cap mutant runs",
               file=sys.stderr)
@@ -328,16 +332,21 @@ def cmd_run(out, since, files, test_root=os.curdir):
     for rel in files:
         src = srcs[rel]
         src_lines = src.splitlines()
-        mutants, unit_of = plan(src, changed_lines(root, rel, since, len(src_lines)))
+        chosen = changed_lines(root, rel, since, len(src_lines), lines.get(rel))
+        mutants, unit_of = plan(src)
         per_test_map.save(os.path.join(out, rel.replace("/", "_") + ".map.tsv"),
                           *coverage_map(rel, src, unit_of, hits[rel], passed))
-        print(f"shell_mutation: {rel}: {len(mutants)} mutants on changed lines", flush=True)
+        kept = sum(m[0] in chosen for m in mutants)
+        print("shell_mutation: " + (mutation_filter.summary(rel, kept, len(mutants), rel in lines)
+                                    if since or rel in lines else f"{rel}: {kept} mutants"))
         occurrences = {}
         for n, mutator, a, b, rep in mutants:
             occurrence = occurrences[mutator] = occurrences.get(mutator, -1) + 1
             tests = sorted(set().union(*(hits[rel].get(m, set()) for m in unit_of[n])), key=order.get)
             where = f"{rel}:{n}"
-            if not tests:
+            if n not in chosen:
+                outcome, output = None, mutation_filter.NOT_GIVEN if rel in lines else mutation_filter.REASON
+            elif not tests:
                 outcome, output = "survived", f"{NO_COVERAGE} ({where})"
             else:
                 with open(os.path.join(copy, rel), "w", encoding="utf-8") as f:
@@ -352,7 +361,8 @@ def cmd_run(out, since, files, test_root=os.curdir):
                 output = f"shell_mutation: {len(tests)} tests run {where}\n{output}"
                 outcome, output = (("killed", "timeout") if code is None else
                                    ("survived", output) if code == 0 else ("killed", output))
-            print(f"  {where} {mutator} -> {rep!r}: {outcome if tests else 'not covered'}", flush=True)
+            if outcome:
+                print(f"  {where} {mutator} -> {rep!r}: {outcome if tests else 'not covered'}", flush=True)
             records.append(record(f"shell:{rel}:{n}:{a}:{mutator}", rel, n, mutator, occurrence, a, b,
                                   src_lines[n - 1], rep, outcome, output))
     with open(os.path.join(out, "shell.jsonl"), "w") as f:
@@ -367,10 +377,12 @@ def main(argv):
         parser = argparse.ArgumentParser(prog="shell_mutation.py run", description="See the module docstring.")
         parser.add_argument("out")
         parser.add_argument("--since")
+        parser.add_argument("--lines", action="append", default=[], metavar="FILE:LINES")
         parser.add_argument("--root", default=os.curdir)
         parser.add_argument("files", nargs="+")
         args = parser.parse_args(argv[1:])  # exits 2 with a usage message on bad arguments
-        return cmd_run(args.out, args.since, args.files, args.root)
+        return cmd_run(args.out, args.since, args.files, args.root,
+                       {f: spec for f, _, spec in (given.rpartition(":") for given in args.lines)})
     print(__doc__, file=sys.stderr)
     return 2
 

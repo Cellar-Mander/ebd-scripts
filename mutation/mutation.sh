@@ -3,8 +3,11 @@
 # (mutation_run= and mutation_rerun= in .claude/checks, or a CI mutation job). The shared harness: the repo keeps
 # only its config, a bash file this script sources (default .claude/mutation.conf at the repo root).
 #   mutation.sh [--config FILE]                     the files in the config's DEFAULT
-#   mutation.sh [--config FILE] FILE...             just those (a key of TESTS or one of SHELL_SCRIPTS)
-#   mutation.sh [--config FILE] --since REV FILE... only mutants on lines changed since REV (the PR mutation job)
+#   mutation.sh [--config FILE] FILE[:LINES]...     just those (a key of TESTS or one of SHELL_SCRIPTS). With LINES,
+#                                                   such as 12, 10-20 or 3,10-20, only the mutants on those lines
+#   mutation.sh [--config FILE] --since REV [FILE...]  only mutants on lines changed since this branch left REV (the
+#                                                   PR mutation job); without FILE, in every file that changed, and
+#                                                   if none of them is in the config it says so and writes no report
 #   mutation.sh [--config FILE] --list              the keys of TESTS and SHELL_SCRIPTS, one a line
 # Run it from anywhere in the repo; it works from the repo root, and every path (FILE, the config's keys, the
 # report's) is repo-relative.
@@ -26,6 +29,9 @@
 # mutated files (per-test-map.md). Each file's results go to .mutation/partial.jsonl as soon as it finishes; only a
 # run that finishes every file moves that to report.jsonl, so a failed run keeps what finished without leaving a
 # partial report where mutant-triage would take it for a whole one.
+#
+# A run limited to some lines still lists each file's other mutants in the report, as skipped, so mutant-triage can
+# tell it from a whole-file run.
 #
 # Each mutant runs only the tests that execute its line (mutation_select.py, from a per-test coverage map of the
 # unmutated code), all of them to the end, so the output names every test that kills it; a mutant on a line no test
@@ -53,21 +59,50 @@ MEMORY_KIB=1048576
 # shellcheck source=/dev/null
 . "$config"
 
+list() { printf '%s\n' "${!TESTS[@]}" "${SHELL_SCRIPTS[@]}" | grep -v '^$' | sort || true; }
 if [ "${1:-}" = --list ]; then
-  printf '%s\n' "${!TESTS[@]}" "${SHELL_SCRIPTS[@]}" | grep -v '^$' | sort || true
+  list
   exit 0
 fi
 since=
 if [ "${1:-}" = --since ]; then
   since=${2:?mutation.sh: --since needs a git revision}
   shift 2
-  if [ $# -eq 0 ]; then  # no files would mean the DEFAULT run, and nothing changed
-    echo "mutation.sh: --since needs the files to mutate" >&2
+  # The commit the branch left REV at, so that what REV gained since doesn't count as changed here.
+  if ! base=$(git merge-base "$since" HEAD 2>/dev/null || git rev-parse --verify --quiet "$since^{commit}"); then
+    echo "mutation.sh: --since: git knows no revision $since" >&2
     exit 2
   fi
+  if [ $# -eq 0 ]; then  # never the DEFAULT run: that would mutate whole files
+    changed=$({ git -c core.quotePath=false diff --name-only --diff-filter=AMR "$base" --
+      git -c core.quotePath=false ls-files --others --exclude-standard; } | grep -Fx -f <(list) || true)
+    if [ -z "$changed" ]; then
+      echo "mutation.sh: no file in $config changed since $since: nothing to mutate, nothing was tested"
+      exit 0
+    fi
+    mapfile -t changed <<<"$changed"
+    set -- "${changed[@]}"
+  fi
+  since=$base
 fi
 
-files=("$@")
+declare -A lines=()  # file -> the LINES it is limited to
+files=()
+for f in "$@"; do
+  if [[ $f == *:* ]]; then
+    if [ -n "$since" ]; then
+      echo "mutation.sh: $f: give lines or --since, not both" >&2
+      exit 2
+    fi
+    lines[${f%:*}]=${f##*:}
+    f=${f%:*}
+  fi
+  files+=("$f")
+done
+if [ ${#lines[@]} -gt 0 ] && [ -n "$(printf '%s\n' "${files[@]}" | sort | uniq -d)" ]; then
+  echo "mutation.sh: a file is given twice; name all its lines at once, such as FILE:3,10-20" >&2
+  exit 2
+fi
 [ ${#files[@]} -gt 0 ] || files=("${DEFAULT[@]}")
 if [ ${#files[@]} -eq 0 ]; then
   echo "mutation.sh: no files given and the config's DEFAULT is empty" >&2
@@ -87,9 +122,13 @@ if ! flock -n 9; then
 fi
 # Check every file before deleting an earlier run's reports, so a typo doesn't cost the last report.
 for f in "${files[@]}"; do
-  is_shell "$f" && continue
-  if [ -z "${TESTS[$f]:-}" ]; then
+  if ! is_shell "$f" && [ -z "${TESTS[$f]:-}" ]; then
     echo "mutation.sh: no test command for $f; add it to TESTS in $config" >&2
+    exit 2
+  fi
+  [ -z "${lines[$f]+x}" ] || python3 "$harness/mutation_filter.py" --check "$f" "${lines[$f]}" 9>&- || exit 2
+  if [ -n "$since" ] && ! git ls-files --error-unmatch -- "$f" >/dev/null 2>&1; then
+    echo "mutation.sh: git doesn't track $f, so --since would find no changed line in it; run git add -N $f first" >&2
     exit 2
   fi
   # A run that is killed leaves its current mutant in the file: it keeps a copy and restores it on exit. If a copy is
@@ -200,10 +239,13 @@ EOF
   background - cosmic-ray init --force "$out/$name.toml" "$out/$name.sqlite"
   background - cr-filter-pragma "$out/$name.sqlite"
   background - python3 "$harness/mutation_annotations.py" "$out/$name.sqlite" "$f"  # equivalent: never evaluated
-  [ -z "$since" ] || background - python3 "$harness/mutation_filter.py" "$out/$name.sqlite" "$f" "$since"
-  # A --since run with nothing left to run on this file needs no map or exec; its skipped mutants still go in the
+  limit=()
+  [ -z "$since" ] || limit=("$since")
+  [ -z "${lines[$f]:-}" ] || limit=(--lines "${lines[$f]}")
+  [ ${#limit[@]} -eq 0 ] || background - python3 "$harness/mutation_filter.py" "$out/$name.sqlite" "$f" "${limit[@]}"
+  # A limited run with nothing left to run on this file needs no map or exec; its skipped mutants still go in the
   # report.
-  if [ -z "$since" ] || [ "$(pending "$out/$name.sqlite")" -gt 0 ]; then
+  if [ ${#limit[@]} -eq 0 ] || [ "$(pending "$out/$name.sqlite")" -gt 0 ]; then
     background - python3 "$harness/mutation_select.py" map "$out/$name.map.tsv" "$f" "${names[@]}"
     maps+=("$out/$name.map.tsv")
     background "$MEMORY_KIB" cosmic-ray exec "$out/$name.toml" "$out/$name.sqlite"
@@ -215,7 +257,12 @@ done
 for r in "${!shell_roots[@]}"; do
   read -ra shell <<<"${shell_roots[$r]}"
   use_root "${shell[0]}"
-  background - python3 "$harness/shell_mutation.py" run "$out" ${since:+--since "$since"} --root "$r" "${shell[@]}"
+  limit=()
+  [ -z "$since" ] || limit=(--since "$since")
+  for f in "${shell[@]}"; do
+    [ -z "${lines[$f]:-}" ] || limit+=(--lines "$f:${lines[$f]}")
+  done
+  background - python3 "$harness/shell_mutation.py" run "$out" "${limit[@]}" --root "$r" "${shell[@]}"
   for f in "${shell[@]}"; do
     maps+=("$out/${f//\//_}.map.tsv")
   done
