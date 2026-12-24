@@ -865,6 +865,15 @@ def load_plans():
         return []
 
 
+def forget_red_check():
+    """Lets edits through again that bin/triage-plan-hook refuses since a red mutation-check; whether it refused any."""
+    try:
+        os.remove(os.path.join(state_dir(), "red-check.json"))
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def branch():
     return git("branch", "--show-current")
 
@@ -957,6 +966,8 @@ def plan_new(a, root, cfg, plans):
     found = sorted((f for f in found if f[0].key not in planned and a.file in (None, f[0].file)),
                    key=lambda f: (f[0].file, f[0].line, f[0].col))
     if not found:
+        if not a.file:
+            forget_red_check()
         sys.exit("mutant-triage: nothing left to plan in that report")
     old = [p for p in here(plans) if not p["approved"]]
     kept = {r["key"]: r for p in old for r in p["rows"]}
@@ -971,6 +982,7 @@ def plan_new(a, root, cfg, plans):
     plans.append({"report": a.report, "branch": branch(), "tree": tree_state(), "approved": "", "commit": "",
                   "rows": rows})
     save_state("plans.json", plans)
+    forget_red_check()  # the unapproved plan refuses edits now
     print(f"Plan started from {a.report!r}: {len(rows)} mutant(s) to give an action. Edit nothing in the "
           "repository until the user approves it.")
     note(new[0])
@@ -1202,9 +1214,13 @@ def plan_pr(_a, _root, _cfg, plans):
 
 
 def plan_drop(_a, _root, _cfg, plans):
+    was_red = forget_red_check()
     mine = here(plans)
     drop = [p for p in mine if not p["approved"]] or [p for p in mine if any(not r["result"] for r in p["rows"])]
     if not drop:
+        if was_red:
+            print("Edits are allowed again. The red mutation-check's survivors are still not planned.")
+            return 0
         sys.exit("mutant-triage: no open plan on this branch")
     dropped = sum(not r["result"] for p in drop for r in p["rows"])
     for p in drop:
