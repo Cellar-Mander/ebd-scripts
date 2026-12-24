@@ -230,28 +230,28 @@ def parse_test_map(text):
 
 def cr_coverage(report_path):
     """Which tests run each line of the mutated files, {file: {sha256, tests, lines}}, from the test-map.tsv that the
-    mutation harness writes next to its report (mutation/per-test-map.md), or the coverage.json that it wrote before
-    dev-tools 0.8.0; {} if there is neither. Exits if the map can't be read."""
+    mutation harness writes next to its report (mutation/per-test-map.md); {} if there is none. Exits if the map
+    can't be read, or if there is only the coverage.json that the harness wrote before dev-tools 0.8.0."""
     path = os.path.join(os.path.dirname(report_path), "test-map.tsv")
     try:
         with open(path, encoding="utf-8", newline="") as f:
             files, tests = parse_test_map(f.read())
     except FileNotFoundError:
-        pass
+        folder = os.path.dirname(report_path)
+        # `coverage json` writes a coverage.json too, without hashes: that one is not the harness's
+        if '"sha256": "' in read_source(folder, "coverage.json"):
+            sys.exit(f"mutant-triage: {os.path.join(folder, 'coverage.json')} is in the format from before dev-tools "
+                     "0.8.0, which is no longer read. Run the mutation harness again to get a test-map.tsv, or delete "
+                     "the file to read the report without coverage")
+        return {}
     except ValueError as e:
         sys.exit(f"mutant-triage: {path}: {e}")
-    else:
-        cov = {p: {"sha256": sha, "tests": list(tests), "lines": {}} for p, sha in files.items()}
-        for i, (src, _) in enumerate(tests.values()):
-            for p, spans in src.items():
-                for n in spans if isinstance(spans, str) else (n for a, b in spans for n in range(a, b + 1)):
-                    cov[p]["lines"].setdefault(str(n), []).append(i)
-        return cov
-    try:
-        with open(os.path.join(os.path.dirname(report_path), "coverage.json"), encoding="utf-8") as f:
-            return json.load(f).get("files") or {}
-    except (OSError, ValueError):
-        return {}
+    cov = {p: {"sha256": sha, "tests": list(tests), "lines": {}} for p, sha in files.items()}
+    for i, (src, _) in enumerate(tests.values()):
+        for p, spans in src.items():
+            for n in spans if isinstance(spans, str) else (n for a, b in spans for n in range(a, b + 1)):
+                cov[p]["lines"].setdefault(str(n), []).append(i)
+    return cov
 
 
 def cr_covered_by(cov, src, first, last):
