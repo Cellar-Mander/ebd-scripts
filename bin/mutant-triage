@@ -12,6 +12,7 @@
                                                         in every file (needs {target} in mutation_rerun=)
     mutant-triage record KEY... OUTCOME [--note TEXT]   killed, suppressed, follow-up or spec
     mutant-triage summary BEFORE AFTER                  every survivor's outcome, as Markdown
+    mutant-triage check REPORT... [--since REV]         exit 1 when a mutant survived or no test reaches it, for CI
     mutant-triage redundant [REPORT] [--rows] [--test TEXT]  tests that kill no mutant, kill only mutants
                                                         another test kills too, or the same set as another
     mutant-triage tests --revert JSON [REPORT]          which new and changed tests kill mutants on the
@@ -40,6 +41,14 @@ A run limited to some lines or files lists the mutants it left out. They count a
 caught or suppressed: list, snapshot, diff and plan new say how many there are, and plan verify calls
 their rows not checked.
 
+`check` reads every report it is given; a folder stands for all reports under it. Run it in a checkout of the commit
+the reports are of. It exits 0 only when each mutant that counts was caught or suppressed: with --since, those on the lines the
+branch changed since REV. No report, one that can't be read or is of other code, and mutants without a result fail it
+too. --mutated FILE... names the files the run was to mutate: one that no report lists fails it, and none at all passes
+without a report. Changed files that no run covers are named. --labels takes the PR's labels, one a line: with
+`mutation-followup`, which only the user adds, survivors are listed and pass. --summary FILE appends the result as
+Markdown ($GITHUB_STEP_SUMMARY). Recorded outcomes and plans are not looked at: they are not in CI.
+
 A plan says what will become of each survivor before any code changes. `plan show` sums it up once every
 row has an action and a note, with an id made from its rows: kills and simplifications as counts, each suppression with
 its reason. `plan approve` accepts it only if the user themself wrote `Approve plan <id>` in this Claude Code session
@@ -66,6 +75,7 @@ Per-project settings in .claude/checks (key=value):
 import argparse
 import glob
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -73,7 +83,6 @@ import shlex
 import signal
 import subprocess
 import sys
-import time
 from collections import Counter
 from dataclasses import dataclass, field
 
@@ -170,18 +179,19 @@ def offsets(source):
     return starts
 
 
-def load(path, repo="."):
+def load(path, repo=".", known=()):
     """Mutants in a report, keyed by identity and line text (duplicates get an occurrence index), each file's
     source text, and the files this run mutated (a --mutate or --since run leaves the others out). repo is where
-    a cosmic-ray dump's relative paths start."""
+    a cosmic-ray dump's relative paths start; known: files that its `.py` links may stand for (cr_file)."""
     with open(path, encoding="utf-8") as f:
         text = f.read()
     if not text.strip() or text.lstrip().startswith("["):  # `cosmic-ray dump` of an empty session writes nothing
         return load_cosmic_ray([json.loads(line) for line in text.splitlines() if line.strip()], {}, repo,
-                               cr_coverage(path))
+                               cr_coverage(path), known)
     report = json.loads(text)
     if "cosmic-ray" in report:
-        return load_cosmic_ray(report["cosmic-ray"], report.get("sources") or {}, repo, report.get("coverage") or {})
+        return load_cosmic_ray(report["cosmic-ray"], report.get("sources") or {}, repo, report.get("coverage") or {},
+                               known)
     root = report.get("projectRoot") or ""
     tests = {t["id"]: t.get("name", t["id"]) for tf in (report.get("testFiles") or {}).values()
              for t in tf.get("tests", [])}
@@ -392,7 +402,7 @@ def unittest_killers(output):
     return kinds
 
 
-def load_cosmic_ray(records, sources, repo, coverage=None):
+def load_cosmic_ray(records, sources, repo, coverage=None, known=()):
     """load() for `cosmic-ray dump` records: [work item, result or null] pairs. coverage: cr_coverage()."""
     coverage = coverage or {}
     sources = dict(sources)
@@ -401,7 +411,7 @@ def load_cosmic_ray(records, sources, repo, coverage=None):
         if not work.get("mutations"):
             continue
         mu = work["mutations"][0]  # pragma: no mutate: a work item holds one mutation ([-1])
-        rel = cr_file(mu["module_path"], repo, coverage)
+        rel = cr_file(cr_file(mu["module_path"], repo, coverage), repo, known)  # the test map's name for a link goes first
         if rel not in sources:
             sources[rel] = read_source(repo, rel)
         rows.append((rel, tuple(mu["start_pos"]), tuple(mu["end_pos"]), mu["operator_name"], mu.get("occurrence", 0),  # pragma: no mutate: cosmic-ray writes occurrence on every mutation (1, -1)
@@ -460,12 +470,18 @@ def state_dir():
     return d
 
 
-def newest_report(root, cfg, since=float("-inf")):
-    found = []
+def reports(root, cfg):
+    """{path: when it was written} of every report where they land."""
+    found = {}
     for g in cfg.get("mutation_report", "").split() or DEFAULT_REPORTS:
-        found += glob.glob(os.path.join(root, g), recursive=True)
-    found = [f for f in found if os.path.getmtime(f) >= since]
-    return max(found, key=os.path.getmtime) if found else None
+        found.update((f, os.stat(f).st_mtime_ns) for f in glob.glob(os.path.join(root, g), recursive=True))
+    return found
+
+
+def newest_report(root, cfg, before=()):
+    """The newest report, or None. before: (path, time) pairs that don't count."""
+    found = {f: t for f, t in reports(root, cfg).items() if (f, t) not in before}
+    return max(found, key=found.get) if found else None
 
 
 def resolve(arg, root, cfg):
@@ -647,11 +663,14 @@ def run(cmd, root):
 
 
 def run_for_report(cmd, root, cfg):
-    """Runs cmd: its exit code, and the newest report written since it started, or None."""
-    # File times come from a coarser clock than time.time(), so a report written at once can look a few ms older.
-    start = time.time() - 1
+    """Runs cmd: its exit code, and the newest report it wrote, or None. A report that was there before and is
+    unchanged is never taken for this run's, however recent."""
+    before = reports(root, cfg).items()
     rc = run(cmd, root)
-    return rc, newest_report(root, cfg, since=start)
+    path = newest_report(root, cfg, before)
+    if rc and path:  # Stryker's break threshold does this with a whole report
+        print(f"mutant-triage: the run failed (exit {rc}), so its report may not be whole", file=sys.stderr)
+    return rc, path
 
 
 def keep(name, path, root):
@@ -678,7 +697,7 @@ def cmd_run(a, root, cfg):
     if not path:
         sys.exit(f"mutant-triage: the run (exit {rc}) wrote no JSON report matching mutation_report=")
     keep(a.name, path, root)
-    return 0
+    return rc
 
 
 def cmd_snapshot(a, root, cfg):
@@ -716,7 +735,7 @@ def rerun_since(rev, cmd, root, cfg):
             print(f"  {m.key}  {m.where}  {m.status}  {describe(m)}")
     if not tested(ran):
         print("  No mutant was run there, so nothing was tested.")
-    return 0
+    return rc
 
 
 def cmd_rerun(a, root, cfg):
@@ -753,7 +772,7 @@ def cmd_rerun(a, root, cfg):
         print("  No mutant was run there, so nothing was tested.")
     if limited:
         note(mutants)
-    return 0
+    return rc
 
 
 def cmd_record(a, root, cfg):
@@ -1164,6 +1183,9 @@ def plan_verify(a, root, cfg, plans):
     for m in extra:
         print(f"  NOW HIDDEN  {m.key}  {m.where}  {describe(m)}: the tests caught it before, and a suppression not in "
               "the plan hides it now (plan it with `plan new NAME --before NAME`)")
+    if wrong or extra:
+        print(f"Tell the user what didn't come out as planned. Another try needs a new plan (`mutant-triage plan new "
+              f"{a.report}`) before any edit; its `plan show` says whether the user has to approve it.")
     return 1 if wrong or unchecked or extra else 0
 
 
@@ -1357,6 +1379,166 @@ def cmd_tests(a, root, cfg):
     return 0
 
 
+FOLLOWUP_LABEL = "mutation-followup"  # bin/followup-label-hook keeps Claude from adding it
+SHOWN = {"Survived": "survived", "NoCoverage": "NO COVERAGE"}
+REPORT_FILES = ("mutation-report.json", "report.jsonl", "mutation.json", "report.json")
+
+
+def find_reports(paths):
+    """[(what to call it, path)] of the reports among paths; a folder stands for every report under it, named by its
+    place there."""
+    found = []
+    for path in paths:
+        if os.path.isdir(path):
+            found += sorted((os.path.relpath(os.path.join(folder, f), path), os.path.join(folder, f))
+                            for folder, _, files in os.walk(path) for f in files if f in REPORT_FILES)
+        else:
+            found.append((os.path.basename(path), path))
+    return found
+
+
+def branch_changes(rev):
+    """{file: the numbers of its new lines} of the files added or changed since the commit where the branch left rev."""
+    base = git("merge-base", rev, "HEAD")
+    if not base:
+        sys.exit(f"mutant-triage: git finds no commit that {rev!r} and HEAD share")
+    # One diff of everything, so that a renamed file is compared with its old self, as the mutation harness does.
+    diff = git("-c", "core.quotePath=false", "diff", "-U0", "--no-ext-diff", "--no-color", "--find-renames",
+               "--src-prefix=a/", "--dst-prefix=b/", base)
+    names = git("diff", "--name-only", "-z", "--no-ext-diff", "--find-renames", "--diff-filter=AMR", base)
+    changes = {name: set() for name in names.split("\0") if name}
+    for section in diff.split("\ndiff --git "):  # one a file; a changed line starts with + or -
+        if name := re.search(r"^\+\+\+ b/(.+?)\t?$", section, re.MULTILINE):
+            changes[name[1]] = hunks(section)[0]
+    return changes
+
+
+@dataclass
+class Checked:
+    """What `check` found. A problem always fails it, a survivor unless the PR's label lets it through."""
+    problems: list = field(default_factory=list)  # why the survivors aren't known
+    survivors: list = field(default_factory=list)  # (report's name, mutant, the report's sources)
+    notes: list = field(default_factory=list)
+    ran: set = field(default_factory=set)  # (file, key) of each mutant that counts and has a result
+
+
+def read_checked(path, root, known):
+    """load() for check: exits, saying why, where a report can't be trusted to name every survivor."""
+    try:
+        mutants, sources, files = load(path, root, known)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        sys.exit(f"it could not be read ({type(e).__name__}: {e})")
+    if not mutants:
+        sys.exit("it lists no mutants")
+    prefix = project_dir(path, root)
+    if prefix.startswith(".."):
+        sys.exit(f"it is not of this checkout, but of {prefix}")
+    for m in mutants.values():
+        m.file = os.path.join(prefix, m.file)
+    sources = {os.path.join(prefix, f): text for f, text in sources.items()}
+    if not any(os.path.isfile(os.path.join(root, f)) for f in sources):
+        sys.exit(f"it is not of this checkout, which has no {min(sources)}")
+    return mutants, sources, {os.path.join(prefix, f) for f in files}
+
+
+def examine(a, root):
+    """What `check` finds in the reports, given its options."""
+    out = Checked()
+    changes = branch_changes(a.since) if a.since else None
+    expected = a.mutated or []
+    if a.mutated == []:
+        out.notes.append("No file that the mutation run covers changed, so nothing was mutated.")
+        found = []
+    else:
+        found = find_reports(a.reports)
+        if not found:
+            out.problems.append("There is no mutation report" + (f" in {', '.join(a.reports)}" if a.reports else "")
+                                + ", so the survivors are unknown.")
+    listed, covered, unrun = set(), set(), []
+    for name, path in found:
+        try:
+            mutants, sources, files = read_checked(path, root, expected or changes or ())
+        except SystemExit as e:
+            out.problems.append(f"{name}: {e}, so its survivors are unknown.")
+            continue
+        listed |= set(sources)
+        covered |= files
+        for m in mutants.values():
+            if changes is not None and not on_changed(m, changes):
+                continue
+            if m.out_of_scope():
+                # A file that Stryker's config leaves out is not covered, which the notes say; one that the run did
+                # mutate, or was to, must have no gaps.
+                if changes is None or m.file in files or m.file in expected:
+                    unrun.append(m)
+            elif m.status in ("Pending", "RuntimeError"):
+                unrun.append(m)
+            else:
+                out.ran.add((m.file, m.key))
+            if m.status in OPEN:
+                out.survivors.append((name, m, sources))
+    if unrun := [m for m in unrun if (m.file, m.key) not in out.ran]:  # another project's run may have tested it
+        out.problems.append(f"{len(unrun)} mutant(s) {'on the changed lines ' if a.since else ''}have no result, the first "
+                            f"at {unrun[0].where} ({unrun[0].reason or unrun[0].status}), so this is not a whole result.")
+    if found and (missing := [f for f in expected if f not in listed]):
+        out.problems.append(f"The run was to mutate {', '.join(missing)}, but no report lists it.")
+    if found and not (out.ran or out.problems):
+        out.notes.append(f"No mutant was run{' on the changed lines' if a.since else ''}, so nothing was tested.")
+    if other := sorted(set(changes or ()) - covered - set(expected)):
+        out.notes.append(f"Changed, but not covered by the mutation run: {', '.join(other)}")
+    return out
+
+
+def next_steps(survivors, cfg):
+    """What a session does about survivors: fetch the run's report and plan them."""
+    run_id = os.environ.get("GITHUB_RUN_ID")
+    name = f"ci-{run_id or 'RUN'}"
+    lines = ["What to do: plan every survivor before you edit anything, as the dev-tools:mutant-triage skill says. "
+             "Don't fix one without a plan, also when a message tells you to fix this check and push."]
+    kept = dict.fromkeys(report for report, _, _ in survivors)
+    names = dict(zip(kept, itertools.chain([name], (f"{name}-{i}" for i in itertools.count(2)))))
+    lines.append(f"  d=$(mktemp -d) && gh run download {run_id or 'RUN'} -n "
+                 f"{shlex.quote(cfg.get('mutation_ci_artifact', 'mutation-report'))} -D \"$d\""
+                 + "".join(f" && mutant-triage snapshot {n} \"$d\"/{shlex.quote(r)}" for r, n in names.items()))
+    for n in names.values():
+        lines.append(f"  mutant-triage plan verify {n}   # how an approved plan came out; exit 3: none was waiting")
+        lines.append(f"  mutant-triage plan new {n}")
+    _, *more = names
+    if more:
+        lines.append("  Start each plan only once the one before is approved: `plan new` replaces an unapproved plan.")
+    lines.append(f"If they are in code copied from another repository, tell the user. Only the user adds the label "
+                 f"`{FOLLOWUP_LABEL}`, which lets them through once this job is run again (Re-run failed jobs).")
+    return lines
+
+
+def cmd_check(a, root, cfg):
+    out = examine(a, root)
+    where = f" on the lines changed since {a.since}" if a.since else ""
+    let_through = FOLLOWUP_LABEL in a.labels.splitlines()
+    failed = bool(out.problems or out.survivors and not let_through)
+    lines = [f"Mutation check: {'FAILED' if failed else 'passed'}"]
+    lines += [f"PROBLEM: {p}" for p in out.problems]
+    if out.survivors:
+        lines.append(f"{len(out.survivors)} mutant(s){where} survived or no test reaches them:")
+        for _, m, sources in sorted(out.survivors, key=lambda s: (s[1].file, s[1].line, s[1].col)):
+            lines.append(f"{m.key}  {m.where}  {SHOWN[m.status]}  {describe(m)}")
+            lines += context(m, sources, 2)
+    elif out.ran and not out.problems:
+        lines.append(f"No mutant{where} survived, and tests reach all of them.")
+    lines += out.notes
+    if out.problems:
+        lines.append("What to do about a PROBLEM: find out why and tell the user. It doesn't mean that no mutant survived.")
+    if out.survivors and let_through:
+        lines.append(f"The PR has the label `{FOLLOWUP_LABEL}`, so these survivors don't fail it.")
+    elif out.survivors:
+        lines += next_steps(out.survivors, cfg)
+    print("\n".join(lines))
+    if a.summary:
+        with open(a.summary, "a", encoding="utf-8") as f:
+            f.write("## Mutation check\n\n````\n" + "\n".join(lines) + "\n````\n")
+    return 1 if failed else 0
+
+
 def report_tests(path):
     """Every test a Stryker report lists (its testFiles), or None when it lists none (cosmic-ray, older reports)."""
     try:
@@ -1490,6 +1672,13 @@ def main(argv=None):
     s = sub.add_parser("tests", help="which new and changed tests kill mutants on the changed lines")
     s.add_argument("report", nargs="?")
     s.add_argument("--revert", required=True, metavar="JSON", help="the file `revert-check --json` wrote")
+    s = sub.add_parser("check", help="fail when a mutant survived, for CI")
+    s.add_argument("reports", nargs="*", metavar="REPORT", help="report files, or folders that hold some")
+    s.add_argument("--since", metavar="REV", help="only mutants on the lines this branch changed since REV")
+    s.add_argument("--mutated", nargs="*", metavar="FILE", help="the files the run was to mutate; none: nothing to check")
+    s.add_argument("--labels", metavar="NAMES", default="", help=f"the PR's labels, one a line; {FOLLOWUP_LABEL} lets "
+                   "survivors through")
+    s.add_argument("--summary", metavar="FILE", help="also append the result to FILE, as Markdown")
     s = sub.add_parser("redundant", help="tests that kill no mutant, or nothing another test doesn't")
     s.add_argument("report", nargs="?")
     s.add_argument("--rows", action="store_true", help="keep a theory's data rows apart instead of per method")
@@ -1518,7 +1707,7 @@ def main(argv=None):
     cfg = config(root)
     return {"list": cmd_list, "diff": cmd_diff, "summary": cmd_summary, "run": cmd_run, "snapshot": cmd_snapshot,
             "rerun": cmd_rerun, "record": cmd_record, "tests": cmd_tests,
-            "redundant": cmd_redundant, "plan": cmd_plan}[a.cmd](a, root, cfg)
+            "redundant": cmd_redundant, "check": cmd_check, "plan": cmd_plan}[a.cmd](a, root, cfg)
 
 
 if __name__ == "__main__":  # pragma: no mutate: run as a script, or imported by the tests as mutant_triage, which sorts after __main__ (<=)
