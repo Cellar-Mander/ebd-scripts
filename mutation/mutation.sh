@@ -3,20 +3,33 @@
 # (mutation_run= and mutation_rerun= in .claude/checks, or a CI mutation job). The shared harness: the repo keeps
 # only its config, a bash file this script sources (default .claude/mutation.conf at the repo root).
 #   mutation.sh [--config FILE]                     the files in the config's DEFAULT
-#   mutation.sh [--config FILE] FILE[:LINES]...     just those (a key of TESTS or one of SHELL_SCRIPTS). With LINES,
-#                                                   such as 12, 10-20 or 3,10-20, only the mutants on those lines
+#   mutation.sh [--config FILE] FILE[:LINES]...     just those (files that --list prints). With LINES, such as 12,
+#                                                   10-20 or 3,10-20, only the mutants on those lines
 #   mutation.sh [--config FILE] --since REV [FILE...]  only mutants on lines changed since this branch left REV (the
 #                                                   PR mutation job); without FILE, in every file that changed, and
-#                                                   if none of them is in the config it says so and writes no report
-#   mutation.sh [--config FILE] --list              the keys of TESTS and SHELL_SCRIPTS, one a line
+#                                                   if it covers none of them it says so and writes no report; it
+#                                                   names the changed files that --list uncovered prints
+#   mutation.sh [--config FILE] --list              the files it covers, one a line: the keys of TESTS, SHELL_SCRIPTS,
+#                                                   and the bash scripts it finds
+#   mutation.sh [--config FILE] --list uncovered    the scripts neither covered nor in EXCLUDE, one a line: CI names
+#                                                   them, so that a file isn't skipped silently
 # Run it from anywhere in the repo; it works from the repo root, and every path (FILE, the config's keys, the
 # report's) is repo-relative.
+#
+# It finds every bash script by its shebang, in the files git tracks and new ones it doesn't ignore, and covers it with
+# the nearest folder above it that has tests/test*.py. What it can't cover by itself is uncovered until the config
+# covers it or gives a reason not to: a Python file (test code, under tests/ or named test_*.py, and empty files don't
+# count), a script for /bin/sh or a .sh file without a shebang (the tracing needs bash), and a bash script with no tests
+# above it or a space in its path.
 #
 # The config sets, all paths repo-relative:
 #   TESTS[FILE]="NAME..."  the unittest names that cover a Python file (a script without .py is mutated through a
 #                          .py link in .mutation/)
-#   SHELL_SCRIPTS=(FILE...) bash scripts, given line mutants; every test under ROOTS[FILE]/tests is traced
-#   ROOTS[FILE]=DIR        the directory the test names are relative to (default .): it goes first on PYTHONPATH
+#   EXCLUDE[FILE]="REASON" a script that is not mutated, and why; a run refuses an exclusion without a reason
+#   SHELL_SCRIPTS=(FILE...) bash scripts to cover besides those it finds. Bash scripts are given line mutants, and
+#                          every test under ROOTS[FILE]/tests is traced
+#   ROOTS[FILE]=DIR        the directory the test names are relative to: it goes first on PYTHONPATH (default ., and
+#                          for a bash script it found, the nearest folder with tests)
 #   DEFAULT=(FILE...)      what a run with no FILE mutates
 #   TIMEOUT[FILE]=SECONDS  seconds per mutant's test run before cosmic-ray kills it (and counts it killed);
 #                          DEFAULT_TIMEOUT (10) otherwise
@@ -51,7 +64,7 @@ if [ ! -f "$config" ]; then
   echo "mutation.sh: no config at $config (see $harness/mutation.sh for what it sets)" >&2
   exit 2
 fi
-declare -A TESTS=() ROOTS=() TIMEOUT=()
+declare -A TESTS=() ROOTS=() TIMEOUT=() EXCLUDE=()
 DEFAULT=()
 SHELL_SCRIPTS=()
 DEFAULT_TIMEOUT=10
@@ -59,9 +72,67 @@ MEMORY_KIB=1048576
 # shellcheck source=/dev/null
 . "$config"
 
-list() { printf '%s\n' "${!TESTS[@]}" "${SHELL_SCRIPTS[@]}" | grep -v '^$' | sort || true; }
+out=.mutation
+declare -A settled=()  # the files the config says something about
+for f in "${!TESTS[@]}" "${SHELL_SCRIPTS[@]}"; do settled[$f]=1; done
+for f in "${!EXCLUDE[@]}"; do
+  if [[ ${EXCLUDE[$f]} != *[![:space:]]* ]]; then
+    echo "mutation.sh: EXCLUDE[$f] in $config gives no reason" >&2
+    exit 2
+  fi
+  if [ -n "${settled[$f]:-}" ]; then
+    echo "mutation.sh: $f is in EXCLUDE in $config, and also in TESTS or SHELL_SCRIPTS" >&2
+    exit 2
+  fi
+  settled[$f]=1
+done
+interpreter() {  # sets $interpreter to the name of the program in $1's shebang, or to nothing
+  interpreter=
+  # -n: a binary file may have no newline for megabytes. read fails at the end of the file, also with text read.
+  if { IFS= read -r -n 200 first || [ -n "$first" ]; } <"$1" && [[ $first == '#!'* ]]; then
+    read -ra words <<<"${first#??}"
+    for w in "${words[@]}"; do
+      case ${w##*/} in
+        env | -* | *=*) ;;
+        *) interpreter=${w##*/}; return ;;
+      esac
+    done
+  fi
+}
+nearest_tests() {  # sets $nearest to the nearest folder above $1 with tests/test*.py, or to nothing
+  nearest=$1
+  while [ "$nearest" != . ]; do
+    if [[ $nearest == */* ]]; then nearest=${nearest%/*}; else nearest=.; fi
+    if compgen -G "$nearest/tests/test*.py" >/dev/null; then return; fi
+  done
+  nearest=
+}
+uncovered=()
+mapfile -d '' -t tracked < <(git ls-files -coz --deduplicate --exclude-standard -- . ":!$out")
+wait "$!"  # a failing git would otherwise look like a repo without scripts
+for f in "${tracked[@]}"; do
+  if [ -n "${settled[$f]:-}" ] || [ ! -s "$f" ] || [ ! -f "$f" ] || [ -L "$f" ]; then continue; fi
+  interpreter "$f"
+  case $interpreter:$f in
+    *:*.py | python*)
+      case /$f in */tests/* | */test_*.py) ;; *) uncovered+=("$f") ;; esac ;;
+    bash:*)
+      nearest_tests "$f"
+      ROOTS[$f]=${ROOTS[$f]:-$nearest}
+      # the run splits a list of scripts at spaces
+      if [[ -z ${ROOTS[$f]} || $f == *[[:space:]]* ]]; then uncovered+=("$f"); else SHELL_SCRIPTS+=("$f"); fi ;;
+    *sh:* | *.sh | *.bash) uncovered+=("$f") ;;
+  esac
+done
+
+lines_of() { printf '%s\n' "$@" | grep -v '^$' | sort || true; }
+list() { lines_of "${!TESTS[@]}" "${SHELL_SCRIPTS[@]}"; }
 if [ "${1:-}" = --list ]; then
-  list
+  case ${2:-} in
+    '') list ;;
+    uncovered) lines_of "${uncovered[@]}" ;;
+    *) echo "mutation.sh: --list takes nothing or uncovered, not $2" >&2; exit 2 ;;
+  esac
   exit 0
 fi
 since=
@@ -74,10 +145,14 @@ if [ "${1:-}" = --since ]; then
     exit 2
   fi
   if [ $# -eq 0 ]; then  # never the DEFAULT run: that would mutate whole files
-    changed=$({ git -c core.quotePath=false diff --name-only --diff-filter=AMR "$base" --
-      git -c core.quotePath=false ls-files --others --exclude-standard; } | grep -Fx -f <(list) || true)
+    all=$(git -c core.quotePath=false diff --name-only --diff-filter=AMR "$base" --
+      git -c core.quotePath=false ls-files --others --exclude-standard)
+    changed=$(grep -Fx -f <(list) <<<"$all" || true)
+    missed=$(grep -Fx -f <(lines_of "${uncovered[@]}") <<<"$all" || true)
+    [ -z "$missed" ] || echo "mutation.sh: changed, but neither covered nor in EXCLUDE in $config, so not mutated:" \
+      "${missed//$'\n'/, }" >&2
     if [ -z "$changed" ]; then
-      echo "mutation.sh: no file in $config changed since $since: nothing to mutate, nothing was tested"
+      echo "mutation.sh: no file it covers changed since $since: nothing to mutate, nothing was tested"
       exit 0
     fi
     mapfile -t changed <<<"$changed"
@@ -112,7 +187,6 @@ is_shell() {  # not grep -q: it would close the pipe early, which pipefail count
   printf '%s\n' "${SHELL_SCRIPTS[@]}" | grep -Fx -- "$1" >/dev/null
 }
 
-out=.mutation
 mkdir -p "$out"
 # One run at a time: a second one would test against the first one's live mutant and overwrite its reports.
 exec 9>"$out/lock"
@@ -123,7 +197,10 @@ fi
 # Check every file before deleting an earlier run's reports, so a typo doesn't cost the last report.
 for f in "${files[@]}"; do
   if ! is_shell "$f" && [ -z "${TESTS[$f]:-}" ]; then
-    echo "mutation.sh: no test command for $f; add it to TESTS in $config" >&2
+    why="no test command for $f; add it to TESTS in $config"
+    why+=" (a bash script needs a bash shebang and tests/test*.py in a folder above it)"
+    if [ -n "${EXCLUDE[$f]:-}" ]; then why="$config excludes $f: ${EXCLUDE[$f]}"; fi
+    echo "mutation.sh: $why" >&2
     exit 2
   fi
   [ -z "${lines[$f]+x}" ] || python3 "$harness/mutation_filter.py" --check "$f" "${lines[$f]}" 9>&- || exit 2
