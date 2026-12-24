@@ -45,8 +45,9 @@ their rows not checked.
 the reports are of. It exits 0 only when each mutant that counts was caught or suppressed: with --since, those on the lines the
 branch changed since REV. No report, one that can't be read or is of other code, and mutants without a result fail it
 too. --mutated FILE... names the files the run was to mutate: one that no report lists fails it, and none at all passes
-without a report. Changed files that no run covers are named. --labels takes the PR's labels, one a line: with
-`mutation-followup`, which only the user adds, survivors are listed and pass. --summary FILE appends the result as
+without a report. Changed files that no run covers are named. A file that Stryker's config excludes is one of those; a
+report can't tell it from a file that a wrong --mutate left out, so give --mutated where the run was given files.
+--labels takes the PR's labels, one a line: with `mutation-followup`, which only the user adds, survivors are listed and pass. --summary FILE appends the result as
 Markdown ($GITHUB_STEP_SUMMARY). Recorded outcomes and plans are not looked at: they are not in CI.
 
 A plan says what will become of each survivor before any code changes. `plan show` sums it up once every
@@ -94,6 +95,7 @@ CAUGHT = ("Killed", "Timeout")
 TOOL_FILTER = re.compile(r"^Removed by .* filter$")
 # Not mutated in this run at all (a --mutate or --since run): leave these out of comparisons.
 OUT_OF_SCOPE = re.compile(r"mutate filter|since filter|line filter|not changed", re.IGNORECASE)
+MUTATE_FILTER = re.compile(r"mutate filter", re.IGNORECASE)  # of these, only what Stryker's `mutate` setting left out
 OUTCOMES = ("killed", "suppressed", "follow-up", "spec")
 WHOLE_LINE_COMMENT = re.compile(r"^\s*//.*$", re.MULTILINE)
 SLASH_COMMENT = re.compile(r"//.*$", re.MULTILINE)
@@ -1423,7 +1425,8 @@ class Checked:
 
 
 def read_checked(path, root, known):
-    """load() for check: exits, saying why, where a report can't be trusted to name every survivor."""
+    """load() for check, without the files that Stryker's config excludes among those the run mutated. Exits, saying
+    why, where a report can't be trusted to name every survivor."""
     try:
         mutants, sources, files = load(path, root, known)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
@@ -1438,7 +1441,11 @@ def read_checked(path, root, known):
     sources = {os.path.join(prefix, f): text for f, text in sources.items()}
     if not any(os.path.isfile(os.path.join(root, f)) for f in sources):
         sys.exit(f"it is not of this checkout, which has no {min(sources)}")
-    return mutants, sources, {os.path.join(prefix, f) for f in files}
+    # Stryker drops the mutants of a file its config excludes only after compiling them and reading its comments, so
+    # compile errors and suppressions there don't show that the run covered it.
+    excluded = {m.file for m in mutants.values() if MUTATE_FILTER.search(m.reason)}
+    excluded -= {m.file for m in mutants.values() if m.status not in ("Ignored", "CompileError")}
+    return mutants, sources, {os.path.join(prefix, f) for f in files} - excluded
 
 
 def examine(a, root):
@@ -1473,7 +1480,7 @@ def examine(a, root):
                     unrun.append(m)
             elif m.status in ("Pending", "RuntimeError"):
                 unrun.append(m)
-            else:
+            elif m.file in files:  # an excluded file's compile errors are no test of it
                 out.ran.add((m.file, m.key))
             if m.status in OPEN:
                 out.survivors.append((name, m, sources))
